@@ -71,6 +71,10 @@ function mapStory(row: DbRow) {
     assigneeResourceId: asString(row.assignee_resource_id),
     assigneeName: asString(row.assignee_name, "Unassigned"),
     assigneeAvatarUrl: asString(row.assignee_avatar_url) || null,
+    assigneeResourceIds: Array.isArray(row.assignee_resource_ids) ? row.assignee_resource_ids.map(String) : [],
+    productLeadResourceId: asString(row.product_lead_resource_id),
+    productLeadName: asString(row.product_lead_name, "Unassigned"),
+    productLeadAvatarUrl: asString(row.product_lead_avatar_url) || null,
   };
 }
 
@@ -82,7 +86,12 @@ function normalizeStoryInput(body: Record<string, unknown>) {
   const priority = asString(body.priority).trim();
   const deadline = validDate(body.deadline);
   const storyPoints = positiveInteger(body.storyPoints);
+  const productLeadResourceId = asString(body.productLeadResourceId).trim();
   const assigneeResourceId = asString(body.assigneeResourceId).trim();
+  const assigneeResourceIds = Array.isArray(body.assigneeResourceIds)
+    ? [...new Set(body.assigneeResourceIds.map(String).map((id) => id.trim()).filter(Boolean))]
+    : assigneeResourceId ? [assigneeResourceId] : [];
+  const primaryAssigneeResourceId = assigneeResourceIds[0] ?? assigneeResourceId;
 
   if (title.length > 200) return { error: "Story title must be 200 characters or fewer." } as const;
   if (!storyType) return { error: "Select a valid story type." } as const;
@@ -91,10 +100,16 @@ function normalizeStoryInput(body: Record<string, unknown>) {
   if (!VALID_PRIORITIES.has(priority)) return { error: "Select a valid priority." } as const;
   if (!deadline) return { error: "Enter a valid deadline." } as const;
   if (storyPoints === null) return { error: "Story points must be a positive whole number." } as const;
-  if (!assigneeResourceId) return { error: "Select an active resource." } as const;
+  if (!productLeadResourceId) return { error: "Select a Product Lead from Resources." } as const;
+  if (assigneeResourceIds.length === 0) return { error: "Add at least one active resource as assignee." } as const;
 
   return {
-    value: { title, storyType, productId, description, priority, deadline, storyPoints, assigneeResourceId },
+    value: {
+      title, storyType, productId, description, priority, deadline, storyPoints,
+      productLeadResourceId,
+      assigneeResourceId: primaryAssigneeResourceId,
+      assigneeResourceIds,
+    },
   } as const;
 }
 
@@ -175,11 +190,16 @@ async function loadStory(id: number) {
     SELECT s.id, s.story_no, s.title, s.story_type, s.product_id, p.name AS product_name,
            s.description, s.priority, s.status, s.deadline,
            s.story_points, s.assignee_resource_id, u.full_name AS assignee_name,
-           u.avatar_url AS assignee_avatar_url
+           u.avatar_url AS assignee_avatar_url,
+           COALESCE((SELECT array_agg(bsa.resource_id) FROM backlog_story_assignees bsa WHERE bsa.story_id = s.id), ARRAY[]::text[]) AS assignee_resource_ids,
+           s.product_lead_resource_id, plu.full_name AS product_lead_name,
+           plu.avatar_url AS product_lead_avatar_url
     FROM backlog_stories s
     LEFT JOIN projects p ON p.id = s.product_id
     LEFT JOIN employees e ON e.resource_id = s.assignee_resource_id
     LEFT JOIN users u ON u.user_id = e.user_id
+    LEFT JOIN employees ple ON ple.resource_id = s.product_lead_resource_id
+    LEFT JOIN users plu ON plu.user_id = ple.user_id
     WHERE s.id = $1
   `, [id]);
   return result.rows[0] ? mapStory(result.rows[0]) : null;
@@ -187,9 +207,10 @@ async function loadStory(id: number) {
 
 async function validateRelationships(
   productId: number,
-  assigneeResourceId: string,
+  productLeadResourceId: string,
+  assigneeResourceIds: string[],
 ) {
-  const [product, resource] = await Promise.all([
+  const [product, productLead, resources] = await Promise.all([
     pool.query("SELECT id FROM projects WHERE id = $1", [productId]),
     pool.query(`
       SELECT e.resource_id
@@ -199,11 +220,21 @@ async function validateRelationships(
         AND e.status = 'Active'
         AND u.status = 'Active'
         AND u.role IN ('EMPLOYEE'::user_role, 'RESOURCE'::user_role)
-    `, [assigneeResourceId]),
+    `, [productLeadResourceId]),
+    pool.query(`
+      SELECT DISTINCT e.resource_id
+      FROM employees e
+      JOIN users u ON u.user_id = e.user_id
+      WHERE e.resource_id = ANY($1::text[])
+        AND e.status = 'Active'
+        AND u.status = 'Active'
+        AND u.role IN ('EMPLOYEE'::user_role, 'RESOURCE'::user_role)
+    `, [assigneeResourceIds]),
   ]);
   return {
     productExists: product.rows.length > 0,
-    resourceExists: resource.rows.length > 0,
+    productLeadValid: productLead.rows.length === 1,
+    assigneesValid: resources.rows.length === assigneeResourceIds.length,
   };
 }
 
@@ -211,8 +242,10 @@ router.get("/backlog/options", requireAuth, async (req, res): Promise<void> => {
   try {
     const isAdmin = req.authUser!.role === "SUPER_ADMIN" || req.authUser!.role === "ADMIN";
     const products = await pool.query<DbRow>(`
-      SELECT p.id, p.name
+      SELECT p.id, p.name, p.product_lead_user_id,
+             plu.full_name AS product_lead_name
       FROM projects p
+      LEFT JOIN users plu ON plu.user_id = p.product_lead_user_id
       ${isAdmin ? "" : "JOIN project_members pm ON pm.project_id = p.id AND pm.user_id = $1"}
       ORDER BY p.name, p.id
     `, isAdmin ? [] : [req.authUser!.userId]);
@@ -226,8 +259,33 @@ router.get("/backlog/options", requireAuth, async (req, res): Promise<void> => {
       ORDER BY u.full_name, e.resource_id
     `);
 
+    const productTeams = await Promise.all(products.rows.map(async (row) => {
+      const projectId = positiveInteger(row.id);
+      const members = await pool.query<DbRow>(`
+        SELECT e.resource_id, u.full_name
+        FROM project_members pm
+        JOIN users u ON u.user_id = pm.user_id
+        JOIN employees e ON e.user_id = pm.user_id
+        WHERE pm.project_id = $1
+          AND e.status = 'Active'
+          AND u.status = 'Active'
+          AND u.role IN ('EMPLOYEE'::user_role, 'RESOURCE'::user_role)
+        ORDER BY u.full_name, e.resource_id
+      `, [projectId]);
+      return {
+        id: String(row.id),
+        name: asString(row.name),
+        productLeadName: asString(row.product_lead_name, "Unassigned"),
+        productLeadUserId: asString(row.product_lead_user_id),
+        teamMembers: members.rows.map((member) => ({
+          id: asString(member.resource_id),
+          name: asString(member.full_name),
+        })),
+      };
+    }));
+
     res.json({
-      products: products.rows.map((row) => ({ id: String(row.id), name: asString(row.name) })),
+      products: productTeams,
       resources: resources.rows.map((row) => ({
         id: asString(row.resource_id),
         name: asString(row.full_name),
@@ -256,19 +314,22 @@ router.get("/backlog/next-story-number", requireAuth, requireRole([...ADMIN_ROLE
 
 router.get("/backlog", requireAuth, async (req, res): Promise<void> => {
   try {
-    const isAdmin = req.authUser!.role === "SUPER_ADMIN" || req.authUser!.role === "ADMIN";
     const result = await pool.query<DbRow>(`
       SELECT s.id, s.story_no, s.title, s.story_type, s.product_id, p.name AS product_name,
              s.description, s.priority, s.status, s.deadline,
              s.story_points, s.assignee_resource_id, u.full_name AS assignee_name,
-             u.avatar_url AS assignee_avatar_url
+             u.avatar_url AS assignee_avatar_url,
+             COALESCE((SELECT array_agg(bsa.resource_id) FROM backlog_story_assignees bsa WHERE bsa.story_id = s.id), ARRAY[]::text[]) AS assignee_resource_ids,
+             s.product_lead_resource_id, plu.full_name AS product_lead_name,
+             plu.avatar_url AS product_lead_avatar_url
       FROM backlog_stories s
       LEFT JOIN projects p ON p.id = s.product_id
       LEFT JOIN employees e ON e.resource_id = s.assignee_resource_id
       LEFT JOIN users u ON u.user_id = e.user_id
-      ${isAdmin ? "" : "WHERE EXISTS (SELECT 1 FROM project_members pm WHERE pm.project_id = s.product_id AND pm.user_id = $1)"}
+      LEFT JOIN employees ple ON ple.resource_id = s.product_lead_resource_id
+      LEFT JOIN users plu ON plu.user_id = ple.user_id
       ORDER BY s.id DESC
-    `, isAdmin ? [] : [req.authUser!.userId]);
+    `);
     res.json({ stories: result.rows.map(mapStory) });
   } catch (error) {
     req.log?.error({ err: error }, "Backlog story lookup failed");
@@ -284,13 +345,21 @@ router.post("/backlog", requireAuth, requireRole([...ADMIN_ROLES]), async (req, 
   }
 
   try {
-    const relationships = await validateRelationships(input.value.productId, input.value.assigneeResourceId);
+    const relationships = await validateRelationships(
+      input.value.productId,
+      input.value.productLeadResourceId,
+      input.value.assigneeResourceIds,
+    );
     if (!relationships.productExists) {
       res.status(400).json({ error: "The selected product does not exist." });
       return;
     }
-    if (!relationships.resourceExists) {
-      res.status(400).json({ error: "The selected resource is no longer active." });
+    if (!relationships.productLeadValid) {
+      res.status(400).json({ error: "Select an active Product Lead from Resources." });
+      return;
+    }
+    if (!relationships.assigneesValid) {
+      res.status(400).json({ error: "Assignees must be active resources." });
       return;
     }
 
@@ -299,9 +368,9 @@ router.post("/backlog", requireAuth, requireRole([...ADMIN_ROLES]), async (req, 
       const result = await client.query<{ id: number }>(`
         INSERT INTO backlog_stories (
           story_no, title, story_type, product_id, description, priority, deadline, story_points,
-          assignee_resource_id, created_by, updated_by
+          assignee_resource_id, product_lead_resource_id, created_by, updated_by
         )
-        VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $10)
+        VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $11)
         RETURNING id
       `, [
         storyNo,
@@ -313,9 +382,18 @@ router.post("/backlog", requireAuth, requireRole([...ADMIN_ROLES]), async (req, 
         input.value.deadline,
         input.value.storyPoints,
         input.value.assigneeResourceId,
+        input.value.productLeadResourceId,
         req.authUser!.userId,
       ]);
       if (!result.rows[0]) throw new Error("Backlog story insert returned no row.");
+      const storyId = result.rows[0].id;
+      for (const resourceId of input.value.assigneeResourceIds) {
+        await client.query(`
+          INSERT INTO backlog_story_assignees (story_id, resource_id)
+          VALUES ($1, $2)
+          ON CONFLICT (story_id, resource_id) DO NOTHING
+        `, [storyId, resourceId]);
+      }
       return result.rows[0].id;
     });
     const story = await loadStory(storyId);
@@ -344,13 +422,21 @@ router.put("/backlog/:id", requireAuth, requireRole([...ADMIN_ROLES]), async (re
   }
 
   try {
-    const relationships = await validateRelationships(input.value.productId, input.value.assigneeResourceId);
+    const relationships = await validateRelationships(
+      input.value.productId,
+      input.value.productLeadResourceId,
+      input.value.assigneeResourceIds,
+    );
     if (!relationships.productExists) {
       res.status(400).json({ error: "The selected product does not exist." });
       return;
     }
-    if (!relationships.resourceExists) {
-      res.status(400).json({ error: "The selected resource is no longer active." });
+    if (!relationships.productLeadValid) {
+      res.status(400).json({ error: "Select an active Product Lead from Resources." });
+      return;
+    }
+    if (!relationships.assigneesValid) {
+      res.status(400).json({ error: "Assignees must be active resources." });
       return;
     }
 
@@ -372,7 +458,8 @@ router.put("/backlog/:id", requireAuth, requireRole([...ADMIN_ROLES]), async (re
       const result = await client.query<{ id: number }>(`
         UPDATE backlog_stories
         SET story_no = $2, title = $3, story_type = $4, product_id = $5, description = $6, priority = $7,
-            deadline = $8, story_points = $9, assignee_resource_id = $10, updated_by = $11, updated_at = NOW()
+            deadline = $8, story_points = $9, assignee_resource_id = $10, product_lead_resource_id = $11,
+            updated_by = $12, updated_at = NOW()
         WHERE id = $1
         RETURNING id
       `, [
@@ -386,9 +473,18 @@ router.put("/backlog/:id", requireAuth, requireRole([...ADMIN_ROLES]), async (re
         input.value.deadline,
         input.value.storyPoints,
         input.value.assigneeResourceId,
+        input.value.productLeadResourceId,
         req.authUser!.userId,
       ]);
       if (!result.rows[0]) throw new Error("Updated backlog story could not be reloaded.");
+      await client.query("DELETE FROM backlog_story_assignees WHERE story_id = $1", [id]);
+      for (const resourceId of input.value.assigneeResourceIds) {
+        await client.query(`
+          INSERT INTO backlog_story_assignees (story_id, resource_id)
+          VALUES ($1, $2)
+          ON CONFLICT (story_id, resource_id) DO NOTHING
+        `, [id, resourceId]);
+      }
       return result.rows[0].id;
     });
     if (updatedStoryId === null) {

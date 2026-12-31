@@ -43,6 +43,12 @@ function asNumber(value: unknown, fallback = 0) {
   return Number.isFinite(parsed) ? parsed : fallback;
 }
 
+function normalizeOptionalNumber(value: unknown) {
+  if (value === null || value === undefined || value === "") return null;
+  const parsed = Number(value);
+  return Number.isInteger(parsed) && parsed > 0 ? parsed : null;
+}
+
 function asDateString(value: unknown) {
   if (!value) return "";
   const date = value instanceof Date ? value : new Date(String(value));
@@ -91,10 +97,12 @@ async function findEmployeeUserId(employeeIdentifier: string): Promise<{ userId:
 
 async function getProjectById(projectId: number) {
   const projectResult = await pool.query<DbRow>(`
-    SELECT id, name, description, status, category, image_color, start_date, end_date,
-           created_by, created_at, updated_at
-    FROM projects
-    WHERE id = $1
+    SELECT p.id, p.name, p.description, p.status, p.category, p.image_color, p.start_date, p.end_date,
+           p.created_by, p.created_at, p.updated_at, p.product_lead_user_id,
+           plu.full_name AS product_lead_name, plu.email AS product_lead_email
+    FROM projects p
+    LEFT JOIN users plu ON plu.user_id = p.product_lead_user_id
+    WHERE p.id = $1
   `, [projectId]);
 
   const row = projectResult.rows[0];
@@ -128,6 +136,9 @@ async function getProjectById(projectId: number) {
     endDate: asDateString(row.end_date),
     status: asString(row.status, "Planning"),
     imageColor: asString(row.image_color, "from-blue-500 to-indigo-600"),
+    productLeadUserId: asString(row.product_lead_user_id),
+    productLeadName: asString(row.product_lead_name),
+    productLeadEmail: asString(row.product_lead_email),
     assignedStaff,
     assignedInterns,
     members: membersResult.rows.map((m) => ({
@@ -173,7 +184,7 @@ router.get("/projects", requireAuth, async (req, res): Promise<void> => {
     `;
     const params: unknown[] = [];
 
-    if (userRole !== "ADMIN" && userRole !== "HR" && userRole !== "MANAGER") {
+    if (userRole !== "SUPER_ADMIN" && userRole !== "ADMIN" && userRole !== "HR" && userRole !== "MANAGER") {
       // Employees and interns only see projects they are assigned to
       query += `
         JOIN project_members pm ON pm.project_id = p.id AND pm.user_id = $1
@@ -202,7 +213,7 @@ router.get("/projects/:id/sprints", requireAuth, async (req, res): Promise<void>
     }
 
     const result = await pool.query<DbRow>(`
-      SELECT s.id, s.name, s.status, s.start_date, s.end_date, s.sprint_slot, s.conflict_flag,
+      SELECT s.id, s.name, s.goal, s.status, s.start_date, s.end_date, s.sprint_slot, s.sort_order, s.conflict_flag,
              COALESCE(
                jsonb_agg(to_jsonb(t) || jsonb_build_object('assigned_name', u.full_name, 'assigned_role', u.role))
                  FILTER (WHERE t.id IS NOT NULL),
@@ -213,16 +224,18 @@ router.get("/projects/:id/sprints", requireAuth, async (req, res): Promise<void>
       LEFT JOIN users u ON u.user_id = t.assigned_to
       WHERE s.project_id = $1
       GROUP BY s.id
-      ORDER BY s.start_date NULLS LAST, s.id
+      ORDER BY COALESCE(s.sort_order, s.sprint_slot, 2147483647), s.start_date NULLS LAST, s.id
     `, [projectId]);
 
     res.json({ sprints: result.rows.map((row) => ({
       id: String(row.id),
       name: asString(row.name),
+      goal: asString(row.goal),
       status: asString(row.status, "Planned"),
       startDate: asDateString(row.start_date),
       endDate: asDateString(row.end_date),
       sprintSlot: row.sprint_slot === null ? null : asNumber(row.sprint_slot),
+      sortOrder: row.sort_order === null ? null : asNumber(row.sort_order),
       conflictFlag: Boolean(row.conflict_flag),
       tasks: row.tasks,
     })) });
@@ -245,6 +258,7 @@ router.post("/projects/:id/sprints", requireAuth, async (req, res): Promise<void
     const sprintSlot = asNumber(req.body?.sprintSlot);
     const status = asString(req.body?.status, "Planned").trim();
     const name = asString(req.body?.name, `Sprint ${sprintSlot}`).trim();
+    const goal = asString(req.body?.goal).trim();
 
     if (![1, 2].includes(sprintSlot)) {
       res.status(400).json({ error: "Each month supports only Sprint 1 and Sprint 2." });
@@ -269,11 +283,18 @@ router.post("/projects/:id/sprints", requireAuth, async (req, res): Promise<void
       return;
     }
 
+    const orderResult = await pool.query<{ sort_order: number }>(`
+      SELECT COALESCE(MAX(sort_order), COUNT(*))::int AS sort_order
+      FROM sprints
+      WHERE project_id = $1
+    `, [projectId]);
+    const sortOrder = (orderResult.rows[0]?.sort_order ?? 0) + 1;
+
     const result = await pool.query<DbRow>(`
-      INSERT INTO sprints (project_id, name, status, start_date, end_date, sprint_slot, created_by, updated_by)
-      VALUES ($1, $2, $3, $4, $5, $6, $7, $7)
-      RETURNING id, name, status, start_date, end_date, sprint_slot, conflict_flag
-    `, [projectId, name, status, startDate, endDate, sprintSlot, req.authUser!.userId]);
+      INSERT INTO sprints (project_id, name, goal, status, start_date, end_date, sprint_slot, sort_order, created_by, updated_by)
+      VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $9)
+      RETURNING id, name, goal, status, start_date, end_date, sprint_slot, sort_order, conflict_flag
+    `, [projectId, name, goal, status, startDate, endDate, sprintSlot, sortOrder, req.authUser!.userId]);
 
     emitToAllProjectMembers(projectId, "sprint_updated", { projectId });
     res.status(201).json({ sprint: result.rows[0] });
@@ -284,6 +305,299 @@ router.post("/projects/:id/sprints", requireAuth, async (req, res): Promise<void
     }
     req.log?.error({ err: error }, "Sprint creation failed");
     res.status(500).json({ error: "Unable to create sprint." });
+  }
+});
+
+function sprintManagerRole(role: string) {
+  return ["SUPER_ADMIN", "ADMIN", "HR", "MANAGER"].includes(role);
+}
+
+async function loadSprint(projectId: number, sprintId: number) {
+  const result = await pool.query<DbRow>(
+    "SELECT id, project_id, name, goal, status, start_date, end_date, sprint_slot, sort_order FROM sprints WHERE id = $1 AND project_id = $2",
+    [sprintId, projectId],
+  );
+  return result.rows[0] ?? null;
+}
+
+router.patch("/projects/:projectId/sprints/:sprintId", requireAuth, async (req, res): Promise<void> => {
+  const projectId = asNumber(req.params.projectId);
+  const sprintId = asNumber(req.params.sprintId);
+  if (!projectId || !sprintId) {
+    res.status(400).json({ error: "Invalid project or sprint ID." });
+    return;
+  }
+  if (!sprintManagerRole(req.authUser!.role)) {
+    res.status(403).json({ error: "Only sprint managers can edit sprints." });
+    return;
+  }
+  try {
+    if (!(await canAccessProject(projectId, req.authUser!.userId, req.authUser!.role))) {
+      res.status(403).json({ error: "You do not have access to this project." });
+      return;
+    }
+    const sprint = await loadSprint(projectId, sprintId);
+    if (!sprint) {
+      res.status(404).json({ error: "Sprint not found." });
+      return;
+    }
+    if (asString(sprint.status).toLowerCase() === "completed") {
+      res.status(409).json({ error: "Completed sprints cannot be edited." });
+      return;
+    }
+
+    const name = req.body?.name === undefined ? asString(sprint.name).trim() : asString(req.body.name).trim();
+    const goal = req.body?.goal === undefined ? asString(sprint.goal) : asString(req.body.goal).trim();
+    const startDate = req.body?.startDate === undefined ? asDateString(sprint.start_date) : asString(req.body.startDate).trim();
+    const endDate = req.body?.endDate === undefined ? asDateString(sprint.end_date) : asString(req.body.endDate).trim();
+    if (!name) {
+      res.status(400).json({ error: "Sprint name is required." });
+      return;
+    }
+    if (!startDate || !endDate) {
+      res.status(400).json({ error: "Start date and end date are required." });
+      return;
+    }
+    if (new Date(`${endDate}T00:00:00`).getTime() < new Date(`${startDate}T00:00:00`).getTime()) {
+      res.status(400).json({ error: "End date must be on or after start date." });
+      return;
+    }
+
+    const result = await pool.query<DbRow>(`
+      UPDATE sprints
+      SET name = $1, goal = $2, start_date = $3, end_date = $4, updated_by = $5, updated_at = NOW()
+      WHERE id = $6 AND project_id = $7
+      RETURNING id, name, goal, status, start_date, end_date, sprint_slot, sort_order
+    `, [name, goal, startDate, endDate, req.authUser!.userId, sprintId, projectId]);
+
+    emitToAllProjectMembers(projectId, "sprint_updated", { projectId, sprintId });
+    res.json({ sprint: {
+      id: String(result.rows[0].id),
+      name: asString(result.rows[0].name),
+      goal: asString(result.rows[0].goal),
+      status: asString(result.rows[0].status, "Planned"),
+      startDate: asDateString(result.rows[0].start_date),
+      endDate: asDateString(result.rows[0].end_date),
+      sprintSlot: result.rows[0].sprint_slot === null ? null : asNumber(result.rows[0].sprint_slot),
+      sortOrder: result.rows[0].sort_order === null ? null : asNumber(result.rows[0].sort_order),
+    } });
+  } catch (error) {
+    req.log?.error({ err: error }, "Sprint update failed");
+    res.status(500).json({ error: "Unable to update sprint." });
+  }
+});
+
+router.patch("/projects/:projectId/sprints/:sprintId/move", requireAuth, async (req, res): Promise<void> => {
+  const projectId = asNumber(req.params.projectId);
+  const sprintId = asNumber(req.params.sprintId);
+  const direction = asString(req.body?.direction).trim().toLowerCase();
+  if (!projectId || !sprintId || !["up", "down"].includes(direction)) {
+    res.status(400).json({ error: "A valid sprint and direction are required." });
+    return;
+  }
+  if (!sprintManagerRole(req.authUser!.role)) {
+    res.status(403).json({ error: "Only sprint managers can reorder sprints." });
+    return;
+  }
+
+  const client = await pool.connect();
+  try {
+    if (!(await canAccessProject(projectId, req.authUser!.userId, req.authUser!.role))) {
+      res.status(403).json({ error: "You do not have access to this project." });
+      return;
+    }
+    await client.query("BEGIN");
+    const result = await client.query<DbRow>(`
+      SELECT id, sort_order
+      FROM sprints
+      WHERE project_id = $1
+      ORDER BY COALESCE(sort_order, sprint_slot, 2147483647), start_date NULLS LAST, id
+      FOR UPDATE
+    `, [projectId]);
+    const index = result.rows.findIndex((row) => asNumber(row.id) === sprintId);
+    const adjacentIndex = direction === "up" ? index - 1 : index + 1;
+    if (index < 0 || adjacentIndex < 0 || adjacentIndex >= result.rows.length) {
+      await client.query("ROLLBACK");
+      res.status(409).json({ error: `Sprint cannot move ${direction}.` });
+      return;
+    }
+
+    const current = result.rows[index];
+    const adjacent = result.rows[adjacentIndex];
+    const currentOrder = index + 1;
+    const adjacentOrder = adjacentIndex + 1;
+    await client.query("UPDATE sprints SET sort_order = $1, updated_at = NOW() WHERE id = $2", [adjacentOrder, asNumber(current.id)]);
+    await client.query("UPDATE sprints SET sort_order = $1, updated_at = NOW() WHERE id = $2", [currentOrder, asNumber(adjacent.id)]);
+    await client.query("COMMIT");
+    emitToAllProjectMembers(projectId, "sprint_updated", { projectId });
+    res.json({ ok: true });
+  } catch (error) {
+    await client.query("ROLLBACK").catch(() => undefined);
+    req.log?.error({ err: error }, "Sprint reorder failed");
+    res.status(500).json({ error: "Unable to reorder sprints." });
+  } finally {
+    client.release();
+  }
+});
+
+router.delete("/projects/:projectId/sprints/:sprintId", requireAuth, async (req, res): Promise<void> => {
+  const projectId = asNumber(req.params.projectId);
+  const sprintId = asNumber(req.params.sprintId);
+  if (!projectId || !sprintId) {
+    res.status(400).json({ error: "Invalid project or sprint ID." });
+    return;
+  }
+  if (!sprintManagerRole(req.authUser!.role)) {
+    res.status(403).json({ error: "Only sprint managers can delete sprints." });
+    return;
+  }
+
+  const client = await pool.connect();
+  try {
+    if (!(await canAccessProject(projectId, req.authUser!.userId, req.authUser!.role))) {
+      res.status(403).json({ error: "You do not have access to this project." });
+      return;
+    }
+    await client.query("BEGIN");
+    const sprintResult = await client.query<DbRow>(
+      "SELECT id, name, status FROM sprints WHERE id = $1 AND project_id = $2 FOR UPDATE",
+      [sprintId, projectId],
+    );
+    const sprint = sprintResult.rows[0];
+    if (!sprint) {
+      await client.query("ROLLBACK");
+      res.status(404).json({ error: "Sprint not found." });
+      return;
+    }
+    if (asString(sprint.status).toLowerCase() !== "planned") {
+      await client.query("ROLLBACK");
+      res.status(409).json({ error: "Only planned sprints can be deleted." });
+      return;
+    }
+
+    const ordered = await client.query<DbRow>(`
+      SELECT id, status
+      FROM sprints
+      WHERE project_id = $1 AND id <> $2
+      ORDER BY COALESCE(sort_order, sprint_slot, 2147483647), start_date NULLS LAST, id
+    `, [projectId, sprintId]);
+    const currentOrdered = await client.query<DbRow>(`
+      SELECT id
+      FROM sprints
+      WHERE project_id = $1
+      ORDER BY COALESCE(sort_order, sprint_slot, 2147483647), start_date NULLS LAST, id
+    `, [projectId]);
+    const currentIndex = currentOrdered.rows.findIndex(row => asNumber(row.id) === sprintId);
+    const nextSprint = currentIndex >= 0
+      ? currentOrdered.rows.slice(currentIndex + 1).find(row => ordered.rows.some(candidate =>
+          asNumber(candidate.id) === asNumber(row.id)
+          && ["planned", "active"].includes(asString(candidate.status).toLowerCase())
+        ))
+      : null;
+    const nextSprintId = nextSprint ? asNumber(nextSprint.id) : null;
+
+    const moved = await client.query<{ count: number }>(
+      "UPDATE tasks SET sprint_id = $1, updated_at = NOW() WHERE sprint_id = $2 RETURNING id",
+      [nextSprintId, sprintId],
+    );
+    await client.query("DELETE FROM sprints WHERE id = $1 AND project_id = $2", [sprintId, projectId]);
+    await client.query(
+      "INSERT INTO audit_logs (actor_user_id, action, entity_type, entity_id, metadata) VALUES ($1, 'sprint_deleted', 'sprint', $2, $3::jsonb)",
+      [req.authUser!.userId, String(sprintId), JSON.stringify({ sprintName: asString(sprint.name), movedStories: moved.rowCount ?? 0, nextSprintId })],
+    );
+    await client.query("COMMIT");
+    emitToAllProjectMembers(projectId, "sprint_updated", { projectId, sprintId });
+    emitToAllProjectMembers(projectId, "task_updated", { sprintId });
+    res.json({ ok: true, movedStories: moved.rowCount ?? 0, movedToSprintId: nextSprintId });
+  } catch (error) {
+    await client.query("ROLLBACK").catch(() => undefined);
+    req.log?.error({ err: error }, "Sprint deletion failed");
+    res.status(500).json({ error: "Unable to delete sprint." });
+  } finally {
+    client.release();
+  }
+});
+
+router.post("/projects/:projectId/sprints/:sprintId/complete", requireAuth, async (req, res): Promise<void> => {
+  const projectId = asNumber(req.params.projectId);
+  const sprintId = asNumber(req.params.sprintId);
+  if (!projectId || !sprintId) {
+    res.status(400).json({ error: "Invalid project or sprint ID." });
+    return;
+  }
+  if (!sprintManagerRole(req.authUser!.role)) {
+    res.status(403).json({ error: "Only sprint managers can complete sprints." });
+    return;
+  }
+
+  const client = await pool.connect();
+  try {
+    if (!(await canAccessProject(projectId, req.authUser!.userId, req.authUser!.role))) {
+      res.status(403).json({ error: "You do not have access to this project." });
+      return;
+    }
+    await client.query("BEGIN");
+    const sprintResult = await client.query<DbRow>(
+      "SELECT id, name, status FROM sprints WHERE id = $1 AND project_id = $2 FOR UPDATE",
+      [sprintId, projectId],
+    );
+    const sprint = sprintResult.rows[0];
+    if (!sprint) {
+      await client.query("ROLLBACK");
+      res.status(404).json({ error: "Sprint not found." });
+      return;
+    }
+    if (asString(sprint.status).toLowerCase() !== "active") {
+      await client.query("ROLLBACK");
+      res.status(409).json({ error: "Only active sprints can be completed." });
+      return;
+    }
+
+    const targetSprintId = req.body?.moveIncompleteToSprintId === undefined
+      ? null
+      : normalizeOptionalNumber(req.body.moveIncompleteToSprintId);
+    if (req.body?.moveIncompleteToSprintId && targetSprintId === null) {
+      await client.query("ROLLBACK");
+      res.status(400).json({ error: "The destination sprint is invalid." });
+      return;
+    }
+    if (targetSprintId !== null) {
+      const target = await client.query<{ id: number }>(
+        "SELECT id FROM sprints WHERE id = $1 AND project_id = $2 AND LOWER(status) = 'planned'",
+        [targetSprintId, projectId],
+      );
+      if (!target.rows[0]) {
+        await client.query("ROLLBACK");
+        res.status(400).json({ error: "Incomplete stories can only move to a planned sprint." });
+        return;
+      }
+    }
+
+    const moved = await client.query<{ id: number }>(`
+      UPDATE tasks
+      SET sprint_id = $1, updated_at = NOW()
+      WHERE sprint_id = $2
+        AND status NOT IN ('Done', 'Completed', 'Done Story', 'Resolved', 'Closed', 'Fulfilled', 'Fixed', 'Retested')
+      RETURNING id
+    `, [targetSprintId, sprintId]);
+    await client.query(
+      "UPDATE sprints SET status = 'Completed', updated_at = NOW(), updated_by = $1 WHERE id = $2 AND project_id = $3",
+      [req.authUser!.userId, sprintId, projectId],
+    );
+    await client.query(
+      "INSERT INTO audit_logs (actor_user_id, action, entity_type, entity_id, metadata) VALUES ($1, 'sprint_completed', 'sprint', $2, $3::jsonb)",
+      [req.authUser!.userId, String(sprintId), JSON.stringify({ sprintName: asString(sprint.name), movedIncompleteStories: moved.rowCount ?? 0, targetSprintId })],
+    );
+    await client.query("COMMIT");
+    emitToAllProjectMembers(projectId, "sprint_updated", { projectId, sprintId });
+    emitToAllProjectMembers(projectId, "task_updated", { sprintId });
+    res.json({ ok: true, movedIncompleteStories: moved.rowCount ?? 0, movedToSprintId: targetSprintId });
+  } catch (error) {
+    await client.query("ROLLBACK").catch(() => undefined);
+    req.log?.error({ err: error }, "Sprint completion failed");
+    res.status(500).json({ error: "Unable to complete sprint." });
+  } finally {
+    client.release();
   }
 });
 
@@ -479,7 +793,7 @@ router.get("/projects/:projectId/attachments/:attachmentId/download", requireAut
 
 // POST /projects: ONLY ADMIN CAN CREATE PROJECTS
 // Backend enforces requireRole(["ADMIN"])
-router.post("/projects", requireAuth, requireRole(["ADMIN"]), async (req, res): Promise<void> => {
+router.post("/projects", requireAuth, requireRole(["ADMIN", "SUPER_ADMIN"]), async (req, res): Promise<void> => {
   const name = asString(req.body?.name).trim();
   const description = asString(req.body?.description).trim();
   const category = asString(req.body?.category, "Web Application").trim();
@@ -492,6 +806,15 @@ router.post("/projects", requireAuth, requireRole(["ADMIN"]), async (req, res): 
   const assignedEmployee = asString(req.body?.assignedEmployeeId ?? req.body?.assignedTo ?? req.body?.employeeId).trim();
   const assignedStaffInput = Array.isArray(req.body?.assignedStaff) ? req.body.assignedStaff : [];
   const allAssignees = [...new Set([assignedEmployee, ...assignedStaffInput].map(String).map((s) => s.trim()).filter(Boolean))];
+  const productLeadIdentifier = asString(
+    req.body?.productLeadUserId ?? req.body?.productLeadId ?? req.body?.productLead,
+  ).trim();
+  const productLead = productLeadIdentifier ? await findEmployeeUserId(productLeadIdentifier) : null;
+
+  if (productLeadIdentifier && !productLead) {
+    res.status(400).json({ error: "Select a valid Product Lead." });
+    return;
+  }
 
   if (!name) {
     res.status(400).json({ error: "Project name is required." });
@@ -503,10 +826,10 @@ router.post("/projects", requireAuth, requireRole(["ADMIN"]), async (req, res): 
     await client.query("BEGIN");
 
     const insertResult = await client.query<DbRow>(`
-      INSERT INTO projects (name, description, category, status, image_color, start_date, end_date, created_by)
-      VALUES ($1, $2, $3, $4, $5, $6, $7, $8)
+      INSERT INTO projects (name, description, category, status, image_color, start_date, end_date, created_by, product_lead_user_id)
+      VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)
       RETURNING id
-    `, [name, description, category, status, imageColor, startDate, endDate, req.authUser!.userId]);
+    `, [name, description, category, status, imageColor, startDate, endDate, req.authUser!.userId, productLead?.userId ?? null]);
 
     const newProjectId = asNumber(insertResult.rows[0].id);
 
@@ -601,6 +924,21 @@ async function handleUpdateProject(req: any, res: any): Promise<void> {
     }
   }
 
+  let nextProductLeadUserId: string | null = existingProject.productLeadUserId || null;
+  if (req.body?.productLeadUserId !== undefined || req.body?.productLeadId !== undefined || req.body?.productLead !== undefined) {
+    const identifier = asString(req.body?.productLeadUserId ?? req.body?.productLeadId ?? req.body?.productLead).trim();
+    if (!identifier) {
+      nextProductLeadUserId = null;
+    } else {
+      const lead = await findEmployeeUserId(identifier);
+      if (!lead) {
+        res.status(400).json({ error: "Select a valid Product Lead." });
+        return;
+      }
+      nextProductLeadUserId = lead.userId;
+    }
+  }
+
   const client = await pool.connect();
   try {
     await client.query("BEGIN");
@@ -622,27 +960,26 @@ async function handleUpdateProject(req: any, res: any): Promise<void> {
     await client.query(`
       UPDATE projects
       SET name = $1, description = $2, category = $3, status = $4,
-          start_date = $5, end_date = $6, image_color = $7, updated_at = NOW()
-      WHERE id = $8
-    `, [name, description, category, status, startDate, endDate, imageColor, projectId]);
+          start_date = $5, end_date = $6, image_color = $7, updated_at = NOW(),
+          product_lead_user_id = $8
+      WHERE id = $9
+    `, [name, description, category, status, startDate, endDate, imageColor, nextProductLeadUserId, projectId]);
 
     // If admin supplied staff assignments, update project_members
-    if (userRole === "ADMIN" && (req.body?.assignedStaff !== undefined || req.body?.assignedEmployeeId !== undefined)) {
+    if (userRole === "ADMIN" && (req.body?.assignedStaff !== undefined || req.body?.assignedEmployeeId !== undefined || req.body?.assignedTo !== undefined)) {
       const assignedEmployee = asString(req.body?.assignedEmployeeId ?? req.body?.assignedTo ?? req.body?.employeeId).trim();
       const assignedStaffInput = Array.isArray(req.body?.assignedStaff) ? req.body.assignedStaff : [];
       const allAssignees = [...new Set([assignedEmployee, ...assignedStaffInput].map(String).map((s) => s.trim()).filter(Boolean))];
 
-      if (allAssignees.length > 0) {
-        await client.query(`DELETE FROM project_members WHERE project_id = $1 AND member_role = 'EMPLOYEE'`, [projectId]);
-        for (const assignee of allAssignees) {
-          const emp = await findEmployeeUserId(assignee);
-          if (emp) {
-            await client.query(`
-              INSERT INTO project_members (project_id, user_id, member_role)
-              VALUES ($1, $2, 'EMPLOYEE')
-              ON CONFLICT (project_id, user_id) DO NOTHING
-            `, [projectId, emp.userId]);
-          }
+      await client.query(`DELETE FROM project_members WHERE project_id = $1 AND member_role = 'EMPLOYEE'`, [projectId]);
+      for (const assignee of allAssignees) {
+        const emp = await findEmployeeUserId(assignee);
+        if (emp) {
+          await client.query(`
+            INSERT INTO project_members (project_id, user_id, member_role)
+            VALUES ($1, $2, 'EMPLOYEE')
+            ON CONFLICT (project_id, user_id) DO NOTHING
+          `, [projectId, emp.userId]);
         }
       }
     }

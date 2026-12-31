@@ -129,6 +129,9 @@ export interface Project {
   imageColor: string;
   assignedStaff: string[];
   assignedInterns: string[];
+  productLeadUserId?: string;
+  productLeadName?: string;
+  productLeadEmail?: string;
   techStack?: string[];
   priority?: "Critical" | "High" | "Medium" | "Low";
   remarks?: string;

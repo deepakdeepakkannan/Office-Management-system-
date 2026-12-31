@@ -9,6 +9,7 @@
     "build": "node ./build.mjs",
     "start": "node --enable-source-maps ./dist/index.mjs",
     "typecheck": "tsc -p tsconfig.json --noEmit",
+    "db:resequence-resource-ids": "tsx src/resequence-resource-ids.ts",
     "bootstrap:superadmin": "tsx src/bootstrap-superadmin.ts",
     "seed:initial-accounts": "tsx src/seed-initial-accounts.ts",
     "seed:initial-accounts:built": "node --enable-source-maps ./dist/seed-initial-accounts.mjs",

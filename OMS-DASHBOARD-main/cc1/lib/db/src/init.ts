@@ -76,19 +76,66 @@ const CREATE_TABLE_STATEMENTS = [
     last_sequence BIGINT NOT NULL DEFAULT 0 CHECK (last_sequence >= 0),
     updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
   )`,
+  `DO $$ BEGIN
+    IF to_regclass('backlog_stories') IS NOT NULL THEN
+      IF EXISTS (
+        SELECT 1 FROM information_schema.columns
+        WHERE table_schema = current_schema()
+          AND table_name = 'backlog_stories'
+          AND column_name = 'assignee_resource_id'
+      ) THEN
+        ALTER TABLE backlog_stories DROP CONSTRAINT IF EXISTS backlog_stories_assignee_resource_id_fkey;
+        ALTER TABLE backlog_stories
+          ADD CONSTRAINT backlog_stories_assignee_resource_id_fkey
+          FOREIGN KEY (assignee_resource_id) REFERENCES employees(resource_id)
+          ON UPDATE CASCADE ON DELETE SET NULL;
+      END IF;
+      IF EXISTS (
+        SELECT 1 FROM information_schema.columns
+        WHERE table_schema = current_schema()
+          AND table_name = 'backlog_stories'
+          AND column_name = 'product_lead_resource_id'
+      ) THEN
+        ALTER TABLE backlog_stories DROP CONSTRAINT IF EXISTS backlog_stories_product_lead_resource_id_fkey;
+        ALTER TABLE backlog_stories
+          ADD CONSTRAINT backlog_stories_product_lead_resource_id_fkey
+          FOREIGN KEY (product_lead_resource_id) REFERENCES employees(resource_id)
+          ON UPDATE CASCADE ON DELETE SET NULL;
+      END IF;
+    END IF;
+    IF to_regclass('backlog_story_assignees') IS NOT NULL THEN
+      ALTER TABLE backlog_story_assignees DROP CONSTRAINT IF EXISTS backlog_story_assignees_resource_id_fkey;
+      ALTER TABLE backlog_story_assignees
+        ADD CONSTRAINT backlog_story_assignees_resource_id_fkey
+        FOREIGN KEY (resource_id) REFERENCES employees(resource_id)
+        ON UPDATE CASCADE ON DELETE CASCADE;
+    END IF;
+  END $$`,
+  `ALTER TABLE employees DROP CONSTRAINT IF EXISTS employees_resource_id_format_chk`,
   `WITH ranked_resource_ids AS (
-    SELECT id, resource_id,
-           ROW_NUMBER() OVER (PARTITION BY resource_id ORDER BY id) AS duplicate_rank
+    SELECT id, resource_id, sequence_number,
+           ROW_NUMBER() OVER (
+             PARTITION BY sequence_number
+             ORDER BY CASE WHEN resource_id ~ '^RES-' THEN 0 ELSE 1 END, id
+           ) AS duplicate_rank
     FROM employees
-    WHERE CASE
-      WHEN resource_id ~ '^CCGHTS-RES-[0-9]{3,}$' THEN
-        SUBSTRING(resource_id FROM 12)::NUMERIC BETWEEN 1 AND 9223372036854775807
-        AND resource_id = 'CCGHTS-RES-' || LPAD(SUBSTRING(resource_id FROM 12)::NUMERIC::TEXT, 3, '0')
-      ELSE FALSE
-    END
+    CROSS JOIN LATERAL (
+      SELECT CASE
+        WHEN resource_id ~ '^RES-[0-9]{3,}$'
+          THEN SUBSTRING(resource_id FROM 5)::NUMERIC
+        WHEN resource_id ~ '^CCGHTS-RES-[0-9]{3,}$'
+          THEN SUBSTRING(resource_id FROM 12)::NUMERIC
+        ELSE NULL
+      END AS sequence_number
+    ) parsed
+    WHERE sequence_number BETWEEN 1 AND 9223372036854775807
+      AND (
+        resource_id = 'RES-' || LPAD(sequence_number::TEXT, 3, '0')
+        OR resource_id = 'CCGHTS-RES-' || LPAD(sequence_number::TEXT, 3, '0')
+      )
   ),
   kept_resource_ids AS (
-    SELECT id, resource_id, SUBSTRING(resource_id FROM 12)::BIGINT AS sequence_number
+    SELECT id, sequence_number::BIGINT AS sequence_number
     FROM ranked_resource_ids
     WHERE duplicate_rank = 1
   ),
@@ -107,31 +154,27 @@ const CREATE_TABLE_STATEMENTS = [
   ),
   assigned_resource_ids AS (
     SELECT needs.id,
-           'CCGHTS-RES-' || LPAD(available.sequence_number::TEXT, 3, '0') AS resource_id
+           'RES-' || LPAD(available.sequence_number::TEXT, 3, '0') AS resource_id
     FROM resources_needing_ids needs
     JOIN available_sequences available USING (row_number)
+  ),
+  desired_resource_ids AS (
+    SELECT id, 'RES-' || LPAD(sequence_number::TEXT, 3, '0') AS resource_id
+    FROM kept_resource_ids
+    UNION ALL
+    SELECT id, resource_id FROM assigned_resource_ids
   )
   UPDATE employees e
-  SET resource_id = COALESCE(kept.resource_id, assigned.resource_id)
-  FROM employees existing
-  LEFT JOIN kept_resource_ids kept ON kept.id = existing.id
-  LEFT JOIN assigned_resource_ids assigned ON assigned.id = existing.id
-  WHERE e.id = existing.id
-    AND e.resource_id IS DISTINCT FROM COALESCE(kept.resource_id, assigned.resource_id)`,
+  SET resource_id = desired.resource_id
+  FROM desired_resource_ids desired
+  WHERE e.id = desired.id
+    AND e.resource_id IS DISTINCT FROM desired.resource_id`,
   `CREATE UNIQUE INDEX IF NOT EXISTS employees_resource_id_uidx ON employees(resource_id)`,
   `ALTER TABLE employees ALTER COLUMN resource_id SET NOT NULL`,
-  `DO $$ BEGIN
-    IF NOT EXISTS (
-      SELECT 1 FROM pg_constraint
-      WHERE conname = 'employees_resource_id_format_chk'
-        AND conrelid = 'employees'::regclass
-    ) THEN
-      ALTER TABLE employees ADD CONSTRAINT employees_resource_id_format_chk
-        CHECK (resource_id ~ '^CCGHTS-RES-[0-9]{3,}$');
-    END IF;
-  END $$`,
+  `ALTER TABLE employees ADD CONSTRAINT employees_resource_id_format_chk
+    CHECK (resource_id ~ '^RES-[0-9]{3,}$')`,
   `INSERT INTO employee_resource_id_sequences (id, last_sequence)
-   SELECT 1, COALESCE(MAX(SUBSTRING(resource_id FROM 12)::BIGINT), 0)
+   SELECT 1, COALESCE(MAX(SUBSTRING(resource_id FROM 5)::BIGINT), 0)
    FROM employees
    ON CONFLICT (id) DO UPDATE SET
      last_sequence = GREATEST(employee_resource_id_sequences.last_sequence, EXCLUDED.last_sequence),
@@ -189,6 +232,10 @@ const CREATE_TABLE_STATEMENTS = [
   `ALTER TABLE projects ADD COLUMN IF NOT EXISTS image_color TEXT DEFAULT 'from-blue-500 to-indigo-600'`,
   `ALTER TABLE projects ADD COLUMN IF NOT EXISTS start_date DATE`,
   `ALTER TABLE projects ADD COLUMN IF NOT EXISTS end_date DATE`,
+  `ALTER TABLE projects ADD COLUMN IF NOT EXISTS product_lead_user_id TEXT REFERENCES users(user_id) ON DELETE SET NULL`,
+  `UPDATE projects
+   SET product_lead_user_id = created_by
+   WHERE product_lead_user_id IS NULL AND created_by IS NOT NULL`,
   `CREATE TABLE IF NOT EXISTS project_members (
     id SERIAL PRIMARY KEY,
     project_id INTEGER NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
@@ -208,12 +255,40 @@ const CREATE_TABLE_STATEMENTS = [
     status TEXT NOT NULL DEFAULT 'To Do',
     deadline DATE NOT NULL,
     story_points INTEGER NOT NULL CHECK (story_points > 0),
-    assignee_resource_id TEXT REFERENCES employees(resource_id) ON DELETE SET NULL,
+    assignee_resource_id TEXT REFERENCES employees(resource_id) ON UPDATE CASCADE ON DELETE SET NULL,
+    product_lead_resource_id TEXT REFERENCES employees(resource_id) ON UPDATE CASCADE ON DELETE SET NULL,
     created_by TEXT REFERENCES users(user_id) ON DELETE SET NULL,
     updated_by TEXT REFERENCES users(user_id) ON DELETE SET NULL,
     created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
     updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
   )`,
+  `DO $$ BEGIN
+    IF NOT EXISTS (
+      SELECT 1 FROM information_schema.columns
+      WHERE table_schema = current_schema()
+        AND table_name = 'backlog_stories'
+        AND column_name = 'product_lead_resource_id'
+    ) THEN
+      ALTER TABLE backlog_stories
+        ADD COLUMN product_lead_resource_id TEXT REFERENCES employees(resource_id) ON UPDATE CASCADE ON DELETE SET NULL;
+      UPDATE backlog_stories s
+      SET product_lead_resource_id = e.resource_id
+      FROM projects p
+      JOIN employees e ON e.user_id = p.product_lead_user_id
+      WHERE s.product_id = p.id AND s.product_lead_resource_id IS NULL;
+    END IF;
+  END $$`,
+  `CREATE TABLE IF NOT EXISTS backlog_story_assignees (
+    story_id INTEGER NOT NULL REFERENCES backlog_stories(id) ON DELETE CASCADE,
+    resource_id TEXT NOT NULL REFERENCES employees(resource_id) ON UPDATE CASCADE ON DELETE CASCADE,
+    created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    PRIMARY KEY (story_id, resource_id)
+  )`,
+  `INSERT INTO backlog_story_assignees (story_id, resource_id)
+   SELECT id, assignee_resource_id
+   FROM backlog_stories
+   WHERE assignee_resource_id IS NOT NULL
+   ON CONFLICT (story_id, resource_id) DO NOTHING`,
   `DO $$ BEGIN
     IF NOT EXISTS (
       SELECT 1 FROM pg_constraint
@@ -385,18 +460,35 @@ const CREATE_TABLE_STATEMENTS = [
   `ALTER TABLE backlog_stories ADD COLUMN IF NOT EXISTS status TEXT NOT NULL DEFAULT 'To Do'`,
   `CREATE INDEX IF NOT EXISTS backlog_stories_product_idx ON backlog_stories(product_id)`,
   `CREATE INDEX IF NOT EXISTS backlog_stories_assignee_idx ON backlog_stories(assignee_resource_id)`,
+  `CREATE INDEX IF NOT EXISTS backlog_story_assignees_resource_idx ON backlog_story_assignees(resource_id)`,
   `CREATE TABLE IF NOT EXISTS sprints (
     id SERIAL PRIMARY KEY,
     project_id INTEGER REFERENCES projects(id) ON DELETE CASCADE,
     name TEXT NOT NULL,
+    goal TEXT NOT NULL DEFAULT '',
     status TEXT NOT NULL DEFAULT 'Planned',
     start_date DATE,
     end_date DATE,
+    sort_order INTEGER,
     created_by TEXT REFERENCES users(user_id) ON DELETE SET NULL,
     updated_by TEXT REFERENCES users(user_id) ON DELETE SET NULL,
     created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
     updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
   )`,
+  `ALTER TABLE sprints ADD COLUMN IF NOT EXISTS goal TEXT NOT NULL DEFAULT ''`,
+  `ALTER TABLE sprints ADD COLUMN IF NOT EXISTS sort_order INTEGER`,
+  `WITH ordered_sprints AS (
+     SELECT id, ROW_NUMBER() OVER (
+       PARTITION BY project_id
+       ORDER BY COALESCE(sprint_slot, 2147483647), start_date NULLS LAST, id
+     ) AS position
+     FROM sprints
+     WHERE sort_order IS NULL
+   )
+   UPDATE sprints s
+   SET sort_order = ordered_sprints.position
+   FROM ordered_sprints
+   WHERE s.id = ordered_sprints.id`,
   `ALTER TABLE sprints ADD COLUMN IF NOT EXISTS sprint_slot INTEGER`,
   `ALTER TABLE sprints ADD COLUMN IF NOT EXISTS conflict_flag BOOLEAN NOT NULL DEFAULT FALSE`,
   `CREATE INDEX IF NOT EXISTS sprints_project_start_slot_idx ON sprints(project_id, start_date, sprint_slot)`,

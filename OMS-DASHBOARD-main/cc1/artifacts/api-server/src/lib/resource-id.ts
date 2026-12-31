@@ -1,4 +1,4 @@
-const RESOURCE_ID_PREFIX = "CCGHTS-RES-";
+const RESOURCE_ID_PREFIX = "RES-";
 const RESOURCE_CODE_PREFIX = "RES-";
 
 export function formatResourceId(sequence: string | bigint) {
@@ -11,9 +11,9 @@ export function formatResourceId(sequence: string | bigint) {
 }
 
 export function resourceCodeFromId(resourceId: string) {
-  const match = resourceId.match(/^CCGHTS-RES-([0-9]{3,})$/);
+  const match = resourceId.match(/^(?:CCGHTS-)?RES-([0-9]{3,})$/);
   if (!match) {
-    throw new Error("Resource ID must use the CCGHTS-RES-### format.");
+    throw new Error("Resource ID must use the RES-### format.");
   }
 
   return `${RESOURCE_CODE_PREFIX}${match[1]}`;

@@ -198,7 +198,11 @@ async function nextCode(client: { query: typeof pool.query }, table: "employees"
 async function nextResourceId(client: { query: typeof pool.query }) {
   const result = await client.query<{ last_sequence: string }>(
     `UPDATE employee_resource_id_sequences
-     SET last_sequence = last_sequence + 1, updated_at = NOW()
+     SET last_sequence = CASE
+           WHEN EXISTS (SELECT 1 FROM employees) THEN last_sequence + 1
+           ELSE 1
+         END,
+         updated_at = NOW()
      WHERE id = 1
      RETURNING last_sequence`,
   );
@@ -517,6 +521,7 @@ router.delete("/employees/:id", requireAuth, requireRole(ADMIN_ONLY), async (req
   const client = await pool.connect();
   try {
     await client.query("BEGIN");
+    await client.query("SELECT pg_advisory_xact_lock(hashtextextended('staff:employee-create', 0))");
 
     const employee = await client.query<{ user_id: string; full_name: string; role: string }>(
       `SELECT e.user_id, u.full_name, u.role::text AS role
@@ -541,6 +546,17 @@ router.delete("/employees/:id", requireAuth, requireRole(ADMIN_ONLY), async (req
     }
 
     await client.query("DELETE FROM users WHERE user_id = $1", [row.user_id]);
+    const remainingEmployees = await client.query("SELECT 1 FROM employees LIMIT 1");
+    if (!remainingEmployees.rowCount) {
+      const resetSequence = await client.query(
+        `UPDATE employee_resource_id_sequences
+         SET last_sequence = 0, updated_at = NOW()
+         WHERE id = 1`,
+      );
+      if (!resetSequence.rowCount) {
+        throw new Error("Unable to reset the Resource ID sequence.");
+      }
+    }
     await client.query("COMMIT");
 
     res.json({ ok: true, employeeId: employeeCode, userId: row.user_id, name: row.full_name });

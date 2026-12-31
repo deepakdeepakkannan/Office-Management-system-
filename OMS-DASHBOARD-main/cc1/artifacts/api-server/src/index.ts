@@ -38,11 +38,11 @@ if (process.env.SUPER_ADMIN_USERNAME || process.env.SUPER_ADMIN_PASSWORD) {
 }
 
 const host = process.env.HOST ?? "0.0.0.0";
-app.listen(port, host, (err) => {
-  if (err) {
-    logger.error({ err }, "Error listening on port");
-    process.exit(1);
-  }
-
+const server = app.listen(port, host, () => {
   logger.info({ host, port }, "Server listening");
+});
+
+server.once("error", (err) => {
+  logger.error({ err, host, port }, "Error listening on port");
+  process.exit(1);
 });

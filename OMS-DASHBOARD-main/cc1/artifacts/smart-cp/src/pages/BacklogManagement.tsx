@@ -1,8 +1,8 @@
 import { useCallback, useEffect, useMemo, useRef, useState, type FormEvent } from "react";
 import {
-  ArrowDown, ArrowDownUp, ArrowUp, CalendarDays, ChevronLeft, ChevronRight, CheckCircle2, Clock3,
+  ArrowDown, ArrowDownUp, ArrowUp, CalendarDays, ChevronLeft, ChevronRight, Check, CheckCircle2, ChevronsUpDown, Clock3,
   Eye, Flag, Flame, Layers3, Minus, MoreHorizontal, Package, Pencil,
-  Plus, Search, Star, Trash2, UserRound, type LucideIcon,
+  Plus, Search, Star, Trash2, UserRound, X, type LucideIcon,
 } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
@@ -19,6 +19,8 @@ import {
 import {
   Select, SelectContent, SelectItem, SelectTrigger, SelectValue,
 } from "@/components/ui/select";
+import { Popover, PopoverContent, PopoverTrigger } from "@/components/ui/popover";
+import { Command, CommandEmpty, CommandGroup, CommandInput, CommandItem, CommandList } from "@/components/ui/command";
 import {
   Table, TableBody, TableCell, TableHead, TableHeader, TableRow,
 } from "@/components/ui/table";
@@ -44,10 +46,20 @@ interface BacklogStory {
   assigneeResourceId: string;
   assigneeName: string;
   assigneeAvatarUrl: string | null;
+  assigneeResourceIds: string[];
+  productLeadResourceId: string;
+  productLeadName: string;
+  productLeadAvatarUrl: string | null;
 }
 
 interface BacklogOptions {
-  products: Array<{ id: string; name: string }>;
+  products: Array<{
+    id: string;
+    name: string;
+    productLeadName: string;
+    productLeadUserId: string;
+    teamMembers: Array<{ id: string; name: string }>;
+  }>;
   resources: Array<{ id: string; name: string }>;
 }
 
@@ -61,6 +73,8 @@ interface StoryForm {
   deadline: string;
   storyPoints: string;
   assigneeResourceId: string;
+  assigneeResourceIds: string[];
+  productLeadResourceId: string;
 }
 
 type SortField = "storyNo" | "title" | "productName" | "description" | "priority" | "deadline" | "storyPoints" | "assigneeName";
@@ -82,6 +96,8 @@ const EMPTY_FORM: StoryForm = {
   deadline: "",
   storyPoints: "",
   assigneeResourceId: "",
+  assigneeResourceIds: [],
+  productLeadResourceId: "",
 };
 const PAGE_SIZE = 5;
 
@@ -185,6 +201,13 @@ function BacklogForm({
 }) {
   const [form, setForm] = useState<StoryForm>(EMPTY_FORM);
   const [formError, setFormError] = useState<string | null>(null);
+  const [assigneeSearch, setAssigneeSearch] = useState("");
+  const [productLeadOpen, setProductLeadOpen] = useState(false);
+  const assigneeQuery = assigneeSearch.trim().toLowerCase();
+  const availableAssignees = options.resources.filter(resource =>
+    !form.assigneeResourceIds.includes(resource.id)
+    && resource.name.toLowerCase().includes(assigneeQuery)
+  );
 
   useEffect(() => {
     setForm(story ? {
@@ -197,8 +220,12 @@ function BacklogForm({
       deadline: story.deadline,
       storyPoints: String(story.storyPoints),
       assigneeResourceId: story.assigneeResourceId,
+      assigneeResourceIds: story.assigneeResourceIds ?? [],
+      productLeadResourceId: story.productLeadResourceId,
     } : EMPTY_FORM);
     setFormError(null);
+    setAssigneeSearch("");
+    setProductLeadOpen(false);
   }, [open, story]);
 
   useEffect(() => {
@@ -226,7 +253,8 @@ function BacklogForm({
   const submit = async (event: FormEvent<HTMLFormElement>) => {
     event.preventDefault();
     if (!form.storyNo.trim() || !form.storyType || !form.productId
-      || !form.description.trim() || !form.priority || !form.deadline || !form.assigneeResourceId) {
+      || !form.description.trim() || !form.priority || !form.deadline
+      || !form.productLeadResourceId || form.assigneeResourceIds.length === 0) {
       setFormError("Complete all fields before saving.");
       return;
     }
@@ -330,29 +358,136 @@ function BacklogForm({
               />
             </div>
             <div className="space-y-2">
-              <Label htmlFor="story-assignee">Owner</Label>
-              <Select
-                value={form.assigneeResourceId}
-                onValueChange={assigneeResourceId => setForm(current => ({ ...current, assigneeResourceId }))}
-              >
-                <SelectTrigger id="story-assignee" aria-label="Owner" disabled={optionsLoading || Boolean(optionsError)}>
-                  <SelectValue placeholder={optionsLoading ? "Loading resources..." : "Select a resource"} />
-                </SelectTrigger>
-                <SelectContent>
-                  {options.resources.map(resource => (
-                    <SelectItem key={resource.id} value={resource.id}>{resource.name}</SelectItem>
-                  ))}
-                </SelectContent>
-              </Select>
-              {options.resources.length === 0 && !optionsLoading && !optionsError && (
-                <p className="text-xs text-muted-foreground">No active resources are available.</p>
-              )}
+              <Label htmlFor="story-product-lead">Product Lead</Label>
+              <Popover open={productLeadOpen} onOpenChange={setProductLeadOpen}>
+                <PopoverTrigger asChild>
+                  <Button
+                    id="story-product-lead"
+                    type="button"
+                    variant="outline"
+                    role="combobox"
+                    aria-expanded={productLeadOpen}
+                    aria-label="Product Lead"
+                    className="h-10 w-full justify-between px-3 font-normal"
+                  >
+                    <span className={form.productLeadResourceId ? "truncate" : "truncate text-muted-foreground"}>
+                      {options.resources.find(resource => resource.id === form.productLeadResourceId)?.name
+                        ?? (optionsLoading
+                          ? "Loading resources..."
+                          : optionsError
+                            ? "Unable to load resources"
+                            : options.resources.length === 0
+                              ? "No resources available"
+                              : "Select a Product Lead")}
+                    </span>
+                    <ChevronsUpDown size={16} className="ml-2 shrink-0 opacity-50" />
+                  </Button>
+                </PopoverTrigger>
+                <PopoverContent className="w-[--radix-popover-trigger-width] p-0" align="start">
+                  <Command>
+                    <CommandInput placeholder="Search resources..." />
+                    <CommandList>
+                      {optionsLoading || optionsError || options.resources.length === 0 ? (
+                        <CommandEmpty>
+                          {optionsLoading
+                            ? "Loading resources..."
+                            : optionsError
+                              ? "Unable to load resources."
+                              : "No resources available"}
+                        </CommandEmpty>
+                      ) : (
+                        <>
+                          <CommandEmpty>No matching resources.</CommandEmpty>
+                          <CommandGroup>
+                            {options.resources.map(resource => (
+                              <CommandItem
+                                key={resource.id}
+                                value={`${resource.name} ${resource.id}`}
+                                onSelect={() => {
+                                  setForm(current => ({ ...current, productLeadResourceId: resource.id }));
+                                  setProductLeadOpen(false);
+                                }}
+                              >
+                                <Check
+                                  size={16}
+                                  className={`mr-2 ${form.productLeadResourceId === resource.id ? "opacity-100" : "opacity-0"}`}
+                                />
+                                {resource.name}
+                              </CommandItem>
+                            ))}
+                          </CommandGroup>
+                        </>
+                      )}
+                    </CommandList>
+                  </Command>
+                </PopoverContent>
+              </Popover>
             </div>
+            {form.productId && (
+              <div className="space-y-2 sm:col-span-2">
+                <Label htmlFor="story-assignees">Assignee</Label>
+                <div className="relative">
+                  <Search size={14} className="absolute left-3 top-1/2 -translate-y-1/2 text-muted-foreground" />
+                  <Input
+                    id="story-assignees"
+                    className="pl-8"
+                    value={assigneeSearch}
+                    onChange={event => setAssigneeSearch(event.target.value)}
+                    placeholder="Search resources..."
+                  />
+                </div>
+                <div className="max-h-32 overflow-y-auto rounded-md border border-input bg-popover p-1">
+                  {availableAssignees.length > 0
+                    ? availableAssignees.map(resource => (
+                        <button
+                          type="button"
+                          key={resource.id}
+                          className="flex w-full items-center rounded-sm px-2 py-1.5 text-left text-sm hover:bg-accent"
+                          onClick={() => setForm(current => ({
+                            ...current,
+                            assigneeResourceIds: [...new Set([...current.assigneeResourceIds, resource.id])],
+                            assigneeResourceId: current.assigneeResourceId || resource.id,
+                          }))}
+                        >
+                          {resource.name}
+                        </button>
+                      ))
+                    : <p className="px-2 py-1.5 text-sm text-muted-foreground">No resources found.</p>}
+                </div>
+                {form.assigneeResourceIds.length > 0 && (
+                  <div className="flex flex-wrap gap-2">
+                    {form.assigneeResourceIds.map(resourceId => {
+                      const resource = options.resources.find(candidate => candidate.id === resourceId);
+                      return (
+                        <span key={resourceId} className="inline-flex items-center gap-1 rounded-full border bg-secondary px-2 py-1 text-xs">
+                          {resource?.name ?? resourceId}
+                          <button
+                            type="button"
+                            aria-label={`Remove ${resource?.name ?? resourceId}`}
+                            onClick={() => setForm(current => {
+                              const assigneeResourceIds = current.assigneeResourceIds.filter(id => id !== resourceId);
+                              return {
+                                ...current,
+                                assigneeResourceIds,
+                                assigneeResourceId: assigneeResourceIds[0] ?? "",
+                              };
+                            })}
+                          >
+                            <X size={12} />
+                          </button>
+                        </span>
+                      );
+                    })}
+                  </div>
+                )}
+              </div>
+            )}
             <div className="space-y-2">
               <Label htmlFor="product-name">Product Name</Label>
               <Select value={form.productId} onValueChange={productId => {
                 if (productId === form.productId) return;
-                setForm(current => ({ ...current, productId }));
+                setForm(current => ({ ...current, productId, assigneeResourceId: "", assigneeResourceIds: [] }));
+                setAssigneeSearch("");
               }}>
                 <SelectTrigger id="product-name" aria-label="Product Name" disabled={optionsLoading || Boolean(optionsError)}>
                   <SelectValue placeholder={optionsLoading ? "Loading products..." : "Select a product"} />
@@ -388,7 +523,8 @@ function BacklogForm({
             <Button
               type="submit"
               disabled={saving || storyNumberLoading || !form.storyNo || Boolean(storyNumberError)
-                || optionsLoading || Boolean(optionsError) || !options.products.length || !options.resources.length}
+                || optionsLoading || Boolean(optionsError) || !options.products.length
+                || !form.productLeadResourceId || !options.resources.length || form.assigneeResourceIds.length === 0}
             >
               {saving ? "Saving..." : "Save"}
             </Button>
@@ -558,6 +694,8 @@ export default function BacklogManagement() {
         deadline: form.deadline,
         storyPoints: Number(form.storyPoints),
         assigneeResourceId: form.assigneeResourceId,
+        assigneeResourceIds: form.assigneeResourceIds,
+        productLeadResourceId: form.productLeadResourceId,
       };
       if (editingStory) {
         const result = await apiJson<{ story: BacklogStory }>(`/backlog/${encodeURIComponent(editingStory.id)}`, {
@@ -773,7 +911,7 @@ export default function BacklogManagement() {
                   <TableHead className="px-1 text-[11px] leading-tight">{sortButton("priority", "Priority")}</TableHead>
                   <TableHead className="px-1 text-[11px] leading-tight">{sortButton("deadline", "Deadline")}</TableHead>
                   <TableHead className="px-1 text-[11px] leading-tight">{sortButton("storyPoints", "Story Points")}</TableHead>
-                  <TableHead className="px-1 text-[11px] leading-tight">{sortButton("assigneeName", "Assignee")}</TableHead>
+                  <TableHead className="px-1 text-[11px] leading-tight">{sortButton("assigneeName", "Product Lead")}</TableHead>
                   <TableHead className="px-1 text-right text-[11px] leading-tight">Actions</TableHead>
                 </TableRow>
               </TableHeader>
@@ -808,10 +946,10 @@ export default function BacklogManagement() {
                     <TableCell className="px-1 py-2">
                       <div className="flex min-w-0 items-start gap-1">
                         <Avatar className="h-5 w-5 shrink-0 border border-border">
-                          <AvatarImage src={story.assigneeAvatarUrl ?? undefined} alt="" />
-                          <AvatarFallback className="bg-primary/10 text-[8px] font-semibold text-primary">{initials(story.assigneeName)}</AvatarFallback>
+                          <AvatarImage src={story.productLeadAvatarUrl ?? undefined} alt="" />
+                          <AvatarFallback className="bg-primary/10 text-[8px] font-semibold text-primary">{initials(story.productLeadName)}</AvatarFallback>
                         </Avatar>
-                        <span className="min-w-0 break-words text-[11px] leading-tight text-slate-700" title={story.assigneeName}>{story.assigneeName}</span>
+                        <span className="min-w-0 break-words text-[11px] leading-tight text-slate-700" title={story.productLeadName}>{story.productLeadName}</span>
                       </div>
                     </TableCell>
                     <TableCell className="px-0.5 py-2"><div className="flex justify-end">{renderStoryActions(story)}</div></TableCell>

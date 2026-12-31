@@ -1,9 +1,9 @@
-import { useState, useRef } from "react";
+import { useState, useRef, useEffect } from "react";
 import { useParams, Link } from "wouter";
 import {
   ArrowLeft, FolderOpen, Calendar, User, FileText, Upload, Download,
   Trash2, Search, Clock, Users, GraduationCap, Activity, CheckCircle2,
-  PauseCircle, XCircle, Loader2, File, FileSpreadsheet, Archive, Image, Presentation
+  PauseCircle, XCircle, Loader2, File, FileSpreadsheet, Archive, Image, Presentation, X
 } from "lucide-react";
 import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
 import { Button } from "@/components/ui/button";
@@ -16,9 +16,10 @@ import { Progress } from "@/components/ui/progress";
 import { useToast } from "@/hooks/use-toast";
 import { motion, AnimatePresence } from "framer-motion";
 import { getAuthSession, roleToNavigationRole } from "@/lib/auth";
+import { apiJson } from "@/lib/api";
 import {
   projects, projectDocuments, staff, students,
-  ProjectDocument, ProjectStatus
+  Project, ProjectDocument, ProjectStatus
 } from "@/data/mockData";
 
 const STATUS_CONFIG: Record<ProjectStatus, { color: string; icon: React.ElementType; bg: string }> = {
@@ -226,7 +227,6 @@ export default function ProjectDetail() {
     : role === "intern"
       ? projects.filter(item => internRecord && item.assignedInterns.includes(internRecord.id))
       : projects;
-  const project = accessibleProjects.find(p => p.id === id);
   const [docs, setDocs] = useState<ProjectDocument[]>(
     projectDocuments.filter(d => d.projectId === id)
   );
@@ -235,6 +235,32 @@ export default function ProjectDetail() {
   const [uploadTitle, setUploadTitle] = useState("");
   const [uploadFile, setUploadFile] = useState<File | null>(null);
   const [uploading, setUploading] = useState(false);
+  const [projectOverride, setProjectOverride] = useState<(typeof projects)[number] | null>(null);
+  const [employeeOptions, setEmployeeOptions] = useState<Array<{ id: string; userId?: string; name: string; designation: string; status: string }>>([]);
+  const [assigneeSearch, setAssigneeSearch] = useState("");
+  const [assigneeIds, setAssigneeIds] = useState<string[]>([]);
+  const [productLeadId, setProductLeadId] = useState("");
+  const [savingAssignments, setSavingAssignments] = useState(false);
+
+  useEffect(() => {
+    apiJson<{ projects: Project[] }>("/projects")
+      .then(payload => {
+        const match = payload.projects.find(item => item.id === id);
+        if (match) setProjectOverride(match);
+      })
+      .catch(() => undefined);
+    apiJson<{ employees: Array<{ id: string; userId?: string; name: string; designation: string; status: string }> }>("/employees")
+      .then(payload => setEmployeeOptions(payload.employees.filter(employee => employee.status !== "Inactive")))
+      .catch(() => setEmployeeOptions([]));
+  }, [id]);
+
+  const project = projectOverride ?? accessibleProjects.find(p => p.id === id);
+  useEffect(() => {
+    if (!projectOverride) return;
+    setAssigneeIds(projectOverride.assignedStaff ?? []);
+    const matchingLead = employeeOptions.find(employee => employee.userId === projectOverride.productLeadUserId);
+    setProductLeadId(matchingLead?.id ?? "");
+  }, [projectOverride, employeeOptions]);
 
   if (!project) {
     return (
@@ -306,6 +332,30 @@ export default function ProjectDetail() {
     }, 900);
   }
 
+  async function handleSaveAssignments() {
+    if (!project) return;
+    setSavingAssignments(true);
+    try {
+      const payload = await apiJson<{ project: Project }>(`/projects/${project.id}`, {
+        method: "PATCH",
+        body: JSON.stringify({
+          productLeadId: productLeadId,
+          assignedStaff: assigneeIds,
+        }),
+      });
+      setProjectOverride(payload.project);
+      toast({ title: "Project assignments saved", description: "Product Lead and assignees were updated." });
+    } catch (error) {
+      toast({
+        title: "Unable to save assignments",
+        description: error instanceof Error ? error.message : "Please try again.",
+        variant: "destructive",
+      });
+    } finally {
+      setSavingAssignments(false);
+    }
+  }
+
   const activityLog = [
     { action: "Project created", by: project.createdBy, date: project.startDate, type: "create" },
     ...docs.slice(0, 4).map(d => ({ action: `"${d.title}" uploaded`, by: d.uploadedBy, date: d.uploadDate, type: "upload" })),
@@ -345,6 +395,10 @@ export default function ProjectDetail() {
                 <div>
                   <p className="text-xs text-muted-foreground font-medium uppercase tracking-wide mb-1">Created By</p>
                   <p className="font-semibold">{project.createdBy}</p>
+                </div>
+                <div>
+                  <p className="text-xs text-muted-foreground font-medium uppercase tracking-wide mb-1">Product Lead</p>
+                  <p className="font-semibold">{project.productLeadName || "Unassigned"}</p>
                 </div>
                 <div>
                   <p className="text-xs text-muted-foreground font-medium uppercase tracking-wide mb-1">Start Date</p>
@@ -434,6 +488,87 @@ export default function ProjectDetail() {
 
         {/* Right column */}
         <div className="space-y-6">
+
+          {role === "admin" && (
+            <Card>
+              <CardHeader className="pb-3">
+                <CardTitle className="text-base flex items-center gap-2">
+                  <User size={15} /> Project Details
+                </CardTitle>
+              </CardHeader>
+              <CardContent className="space-y-4">
+                <div className="space-y-1.5">
+                  <Label>Product Lead</Label>
+                  <select
+                    className="h-9 w-full rounded-md border border-input bg-background px-3 text-sm"
+                    value={productLeadId}
+                    onChange={event => setProductLeadId(event.target.value)}
+                  >
+                    <option value="">Select a Product Lead</option>
+                    {employeeOptions.map(employee => (
+                      <option key={employee.id} value={employee.id}>{employee.name} - {employee.designation}</option>
+                    ))}
+                  </select>
+                </div>
+                <div className="space-y-2">
+                  <Label>Add Assignee</Label>
+                  <div className="relative">
+                    <Search size={14} className="absolute left-3 top-1/2 -translate-y-1/2 text-muted-foreground" />
+                    <Input
+                      className="pl-8"
+                      placeholder="Search team members..."
+                      value={assigneeSearch}
+                      onChange={event => setAssigneeSearch(event.target.value)}
+                    />
+                  </div>
+                  {assigneeSearch.trim() && (
+                    <div className="max-h-32 overflow-y-auto rounded-md border bg-popover p-1">
+                      {employeeOptions
+                        .filter(employee =>
+                          !assigneeIds.includes(employee.id)
+                          && `${employee.name} ${employee.designation}`.toLowerCase().includes(assigneeSearch.toLowerCase())
+                        )
+                        .map(employee => (
+                          <button
+                            type="button"
+                            key={employee.id}
+                            className="flex w-full items-center rounded-sm px-2 py-1.5 text-left text-sm hover:bg-accent"
+                            onClick={() => {
+                              setAssigneeIds(current => [...new Set([...current, employee.id])]);
+                              setAssigneeSearch("");
+                            }}
+                          >
+                            {employee.name} <span className="ml-1 text-xs text-muted-foreground">- {employee.designation}</span>
+                          </button>
+                        ))}
+                    </div>
+                  )}
+                  {assigneeIds.length > 0 && (
+                    <div className="flex flex-wrap gap-2">
+                      {assigneeIds.map(employeeId => {
+                        const employee = employeeOptions.find(item => item.id === employeeId);
+                        return (
+                          <Badge key={employeeId} variant="secondary" className="gap-1 py-1">
+                            {employee?.name ?? employeeId}
+                            <button
+                              type="button"
+                              aria-label={`Remove ${employee?.name ?? employeeId}`}
+                              onClick={() => setAssigneeIds(current => current.filter(id => id !== employeeId))}
+                            >
+                              <X size={12} />
+                            </button>
+                          </Badge>
+                        );
+                      })}
+                    </div>
+                  )}
+                </div>
+                <Button className="w-full" onClick={handleSaveAssignments} disabled={savingAssignments}>
+                  {savingAssignments ? "Saving..." : "Save Assignments"}
+                </Button>
+              </CardContent>
+            </Card>
+          )}
 
           {/* Assigned Staff */}
           <Card>

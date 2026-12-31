@@ -17,7 +17,7 @@ import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@
 import { motion } from "framer-motion";
 import {
   projects as initialProjects, projectDocuments, students, staff,
-  Project, ProjectStatus, ProjectCategory
+  Project, ProjectStatus, ProjectCategory, Staff
 } from "@/data/mockData";
 import { getAuthSession, roleToNavigationRole } from "@/lib/auth";
 import { apiJson } from "@/lib/api";
@@ -427,26 +427,47 @@ function AddProjectDialog({ open, onClose, onAdd }: AddProjectDialogProps) {
   const [form, setForm] = useState({
     name: "", description: "", category: "" as ProjectCategory | "",
     startDate: "", endDate: "", status: "Planning" as ProjectStatus,
+    productLeadId: "",
   });
+  const [employees, setEmployees] = useState<Staff[]>([]);
+  const [assigneeSearch, setAssigneeSearch] = useState("");
+  const [selectedAssignees, setSelectedAssignees] = useState<string[]>([]);
+  const [submitting, setSubmitting] = useState(false);
 
-  function handleSubmit() {
+  useEffect(() => {
+    if (!open) return;
+    apiJson<{ employees: Staff[] }>("/employees")
+      .then(payload => setEmployees(payload.employees.filter(employee => employee.status !== "Inactive")))
+      .catch(() => setEmployees([]));
+  }, [open]);
+
+  async function handleSubmit() {
     if (!form.name || !form.category || !form.startDate || !form.endDate) return;
-    const idx = Math.floor(Math.random() * GRADIENT_OPTIONS.length);
-    onAdd({
-      id: `PRJ${Date.now()}`,
-      name: form.name,
-      description: form.description,
-      category: form.category as ProjectCategory,
-      createdBy: "Admin",
-      startDate: form.startDate,
-      endDate: form.endDate,
-      status: form.status,
-      imageColor: GRADIENT_OPTIONS[idx],
-      assignedStaff: [],
-      assignedInterns: [],
-    });
-    setForm({ name: "", description: "", category: "", startDate: "", endDate: "", status: "Planning" });
-    onClose();
+    setSubmitting(true);
+    try {
+      const idx = Math.floor(Math.random() * GRADIENT_OPTIONS.length);
+      const payload = await apiJson<{ project: Project }>("/projects", {
+        method: "POST",
+        body: JSON.stringify({
+          name: form.name,
+          description: form.description,
+          category: form.category,
+          startDate: form.startDate,
+          endDate: form.endDate,
+          status: form.status,
+          imageColor: GRADIENT_OPTIONS[idx],
+          productLeadId: form.productLeadId,
+          assignedStaff: selectedAssignees,
+        }),
+      });
+      onAdd(payload.project);
+      setForm({ name: "", description: "", category: "", startDate: "", endDate: "", status: "Planning", productLeadId: "" });
+      setSelectedAssignees([]);
+      setAssigneeSearch("");
+      onClose();
+    } finally {
+      setSubmitting(false);
+    }
   }
 
   return (
@@ -490,10 +511,76 @@ function AddProjectDialog({ open, onClose, onAdd }: AddProjectDialogProps) {
               <Input type="date" value={form.endDate} onChange={e => setForm(f => ({ ...f, endDate: e.target.value }))} />
             </div>
           </div>
+          <div className="space-y-1.5">
+            <Label>Product Lead</Label>
+            <Select value={form.productLeadId} onValueChange={value => setForm(f => ({ ...f, productLeadId: value }))}>
+              <SelectTrigger><SelectValue placeholder="Select a Product Lead" /></SelectTrigger>
+              <SelectContent>
+                {employees.map(employee => (
+                  <SelectItem key={employee.id} value={employee.id}>{employee.name} - {employee.designation}</SelectItem>
+                ))}
+              </SelectContent>
+            </Select>
+          </div>
+          <div className="space-y-2">
+            <Label>Add Assignee</Label>
+            <div className="relative">
+              <Search size={14} className="absolute left-3 top-1/2 -translate-y-1/2 text-muted-foreground" />
+              <Input
+                className="pl-8"
+                placeholder="Search team members..."
+                value={assigneeSearch}
+                onChange={event => setAssigneeSearch(event.target.value)}
+              />
+            </div>
+            {assigneeSearch.trim() && (
+              <div className="max-h-32 overflow-y-auto rounded-md border bg-popover p-1">
+                {employees
+                  .filter(employee =>
+                    !selectedAssignees.includes(employee.id)
+                    && `${employee.name} ${employee.designation} ${employee.resourceCode ?? ""}`.toLowerCase().includes(assigneeSearch.toLowerCase())
+                  )
+                  .map(employee => (
+                    <button
+                      type="button"
+                      key={employee.id}
+                      className="flex w-full items-center rounded-sm px-2 py-1.5 text-left text-sm hover:bg-accent"
+                      onClick={() => {
+                        setSelectedAssignees(current => [...new Set([...current, employee.id])]);
+                        setAssigneeSearch("");
+                      }}
+                    >
+                      {employee.name} <span className="ml-1 text-xs text-muted-foreground">- {employee.designation}</span>
+                    </button>
+                  ))}
+              </div>
+            )}
+            {selectedAssignees.length > 0 && (
+              <div className="flex flex-wrap gap-2">
+                {selectedAssignees.map(employeeId => {
+                  const employee = employees.find(item => item.id === employeeId);
+                  return (
+                    <Badge key={employeeId} variant="secondary" className="gap-1 py-1">
+                      {employee?.name ?? employeeId}
+                      <button
+                        type="button"
+                        aria-label={`Remove ${employee?.name ?? employeeId}`}
+                        onClick={() => setSelectedAssignees(current => current.filter(id => id !== employeeId))}
+                      >
+                        <X size={12} />
+                      </button>
+                    </Badge>
+                  );
+                })}
+              </div>
+            )}
+          </div>
         </div>
         <DialogFooter>
           <Button variant="outline" onClick={onClose}>Cancel</Button>
-          <Button onClick={handleSubmit} disabled={!form.name || !form.category || !form.startDate || !form.endDate}>Create Project</Button>
+          <Button onClick={handleSubmit} disabled={submitting || !form.name || !form.category || !form.startDate || !form.endDate}>
+            {submitting ? "Creating..." : "Create Project"}
+          </Button>
         </DialogFooter>
       </DialogContent>
     </Dialog>

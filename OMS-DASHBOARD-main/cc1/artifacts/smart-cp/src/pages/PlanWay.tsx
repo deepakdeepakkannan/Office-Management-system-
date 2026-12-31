@@ -6,6 +6,7 @@ import {
   MessageSquare, Paperclip, FileText, Upload, Download, Trash2, Eye,
   ChevronDown, Plus, Activity, FolderOpen, List, LayoutDashboard,
   TrendingUp, CalendarDays, ChevronUp, ChevronsUpDown, Pencil, FolderKanban,
+  MoreVertical,
 } from "lucide-react";
 import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
 import { Badge } from "@/components/ui/badge";
@@ -26,6 +27,13 @@ import { createBoardMoveAudit } from "@/lib/boardAudit";
 import { Dialog, DialogContent, DialogHeader, DialogTitle, DialogFooter } from "@/components/ui/dialog";
 import { Label } from "@/components/ui/label";
 import {
+  DropdownMenu,
+  DropdownMenuContent,
+  DropdownMenuItem,
+  DropdownMenuSeparator,
+  DropdownMenuTrigger,
+} from "@/components/ui/dropdown-menu";
+import {
   BarChart, Bar, XAxis, YAxis, CartesianGrid, Tooltip,
   ResponsiveContainer, LineChart, Line, PieChart, Pie, Cell, Legend,
 } from "recharts";
@@ -44,11 +52,14 @@ interface Ticket {
   priority: Priority; estimatedHours: number; dueDate: string;
   storyPoints: number; comments: number; attachments: number;
   progress: number; labels: string[]; status: StoryStatus;
+  productId?: string;
+  productName?: string;
+  productLeadName?: string;
 }
 interface Sprint {
   id: string; name: string; duration: string; startDate: string;
   endDate: string; status: "Active" | "Planned" | "Completed";
-  goal: string; capacity: number; velocity: number; tickets: Ticket[];
+  goal: string; capacity: number; velocity: number; sortOrder: number; tickets: Ticket[];
 }
 interface ApiTask {
   id: string | number;
@@ -72,9 +83,26 @@ interface ApiTask {
 interface ApiSprint {
   id: string | number;
   name: string;
+  goal?: string;
+  sortOrder?: number | null;
   status: string;
   startDate: string;
   endDate: string;
+}
+interface ApiBacklogStory {
+  id: string;
+  storyNo: string;
+  title: string;
+  storyType: "Ticket" | "Bug" | "Request" | "Task";
+  productId: string;
+  productName: string;
+  description: string;
+  priority: Priority;
+  status: StoryStatus;
+  storyPoints: number;
+  assigneeName: string;
+  assigneeResourceIds: string[];
+  productLeadName: string;
 }
 interface Doc { id: string; name: string; type: string; size: string; uploadedBy: string; date: string; category: string; }
 interface ProjectAttachment { id: string; name: string; type: string; size: number; uploadedBy: string; uploadedAt: string; }
@@ -252,6 +280,45 @@ function mapApiTicket(task: ApiTask): Ticket {
   };
 }
 
+function mapApiBacklogStory(story: ApiBacklogStory): Ticket {
+  const type: TicketType = story.storyType === "Bug"
+    ? "BUG"
+    : story.storyType === "Request"
+      ? "REQUEST"
+      : story.storyType === "Task"
+        ? "TASK"
+        : "TICKET";
+  return {
+    id: String(story.id),
+    itemId: story.storyNo,
+    version: "",
+    sprintId: null,
+    workItemType: type === "BUG" ? "BUG" : type === "REQUEST" ? "REQUEST" : type === "TASK" ? "TASK" : "TICKET",
+    assignedToUserId: "",
+    description: story.description,
+    type,
+    title: story.title,
+    assignee: story.assigneeName || "Unassigned",
+    startDate: "",
+    severity: "",
+    stepsToReproduce: "",
+    expectedResult: "",
+    actualResult: "",
+    priority: mapTaskPriority(story.priority),
+    estimatedHours: 0,
+    dueDate: "",
+    storyPoints: Number(story.storyPoints) || 0,
+    comments: 0,
+    attachments: 0,
+    progress: story.status === "Done Story" ? 100 : story.status === "In Progress" ? 50 : 0,
+    labels: [],
+    status: story.status,
+    productId: story.productId,
+    productName: story.productName,
+    productLeadName: story.productLeadName,
+  };
+}
+
 function mapApiSprint(sprint: ApiSprint, tasks: ApiTask[]): Sprint {
   const tickets = tasks
     .filter(task => String(task.sprintId ?? "") === String(sprint.id))
@@ -267,9 +334,10 @@ function mapApiSprint(sprint: ApiSprint, tasks: ApiTask[]): Sprint {
     startDate: sprint.startDate,
     endDate: sprint.endDate,
     status: mapSprintStatus(sprint.status),
-    goal: "",
+    goal: sprint.goal ?? "",
     capacity: 0,
     velocity: completedPoints,
+    sortOrder: Number(sprint.sortOrder ?? 0),
     tickets,
   };
 }
@@ -374,6 +442,9 @@ function SummaryTab({ sprint }: { sprint: Sprint }) {
               <p className="text-sm text-muted-foreground mb-1 flex items-center gap-1.5">
                 <CalendarDays size={13} /> {sprint.duration}
               </p>
+              {sprint.goal && (
+                <p className="mt-2 text-sm text-foreground/80"><span className="font-medium">Sprint Goal:</span> {sprint.goal}</p>
+              )}
             </div>
             <div className="flex gap-6 text-center shrink-0">
               <div><p className="text-2xl font-bold text-primary">{sprint.velocity}</p><p className="text-xs text-muted-foreground">Velocity</p></div>
@@ -455,12 +526,24 @@ type SortKey = "itemId" | "title" | "priority" | "assignee" | "status" | "storyP
 
 function BacklogTab({
   sprint,
+  sprints,
   backlogTickets,
   onAssignToSprint,
+  onSelectSprint,
+  onEditSprint,
+  onDeleteSprint,
+  onCompleteSprint,
+  onMoveSprint,
 }: {
   sprint: Sprint;
+  sprints: Sprint[];
   backlogTickets: Ticket[];
   onAssignToSprint?: (ticket: Ticket) => void;
+  onSelectSprint?: (sprintId: string) => void;
+  onEditSprint?: (sprint: Sprint) => void;
+  onDeleteSprint?: (sprint: Sprint) => void;
+  onCompleteSprint?: (sprint: Sprint) => void;
+  onMoveSprint?: (sprint: Sprint, direction: "up" | "down") => void;
 }) {
   const [search, setSearch] = useState("");
   const [pf, setPf] = useState("all");
@@ -500,22 +583,117 @@ function BacklogTab({
 
   return (
     <div className="space-y-3">
+      {sprints.length > 0 && (
+        <Card className="shadow-sm">
+          <CardHeader className="pb-2 pt-4 px-5">
+            <CardTitle className="text-sm font-semibold">Sprints</CardTitle>
+          </CardHeader>
+          <CardContent className="px-5 pb-4 space-y-2">
+            {sprints.map((item, index) => (
+              <div
+                key={item.id}
+                role="button"
+                tabIndex={0}
+                onClick={() => onSelectSprint?.(item.id)}
+                onKeyDown={event => {
+                  if (event.key === "Enter" || event.key === " ") onSelectSprint?.(item.id);
+                }}
+                className={cn(
+                  "flex w-full items-center justify-between gap-3 rounded-lg border p-3 text-left transition-colors",
+                  item.id === sprint.id ? "border-primary/40 bg-primary/5" : "hover:bg-muted/30",
+                )}
+              >
+                <div className="min-w-0 flex-1">
+                  <div className="flex items-center gap-2">
+                    <span className="truncate text-sm font-semibold">{item.name}</span>
+                    <Badge variant="outline" className={cn("text-[10px]", STATUS_BADGE[item.status])}>{item.status}</Badge>
+                  </div>
+                  <p className="mt-1 text-xs text-muted-foreground">{item.duration}</p>
+                  {item.goal && <p className="mt-1 line-clamp-1 text-xs text-muted-foreground">{item.goal}</p>}
+                </div>
+                {onMoveSprint || onEditSprint || onDeleteSprint || onCompleteSprint ? (
+                  <DropdownMenu>
+                    <DropdownMenuTrigger asChild>
+                      <Button
+                        type="button"
+                        size="icon"
+                        variant="ghost"
+                        className="h-8 w-8 shrink-0"
+                        aria-label={`Actions for ${item.name}`}
+                        onClick={event => event.stopPropagation()}
+                      >
+                        <MoreVertical size={16} />
+                      </Button>
+                    </DropdownMenuTrigger>
+                    <DropdownMenuContent align="end" onClick={event => event.stopPropagation()}>
+                      {item.status !== "Completed" && onEditSprint && (
+                        <DropdownMenuItem onSelect={() => onEditSprint(item)}>Edit Sprint</DropdownMenuItem>
+                      )}
+                      {item.status === "Planned" && onDeleteSprint && (
+                        <>
+                          <DropdownMenuSeparator />
+                          <DropdownMenuItem
+                            className="text-destructive focus:text-destructive"
+                            onSelect={() => onDeleteSprint(item)}
+                          >
+                            Delete Sprint
+                          </DropdownMenuItem>
+                        </>
+                      )}
+                      {item.status === "Active" && onCompleteSprint && (
+                        <>
+                          <DropdownMenuSeparator />
+                          <DropdownMenuItem onSelect={() => onCompleteSprint(item)}>Complete Sprint</DropdownMenuItem>
+                        </>
+                      )}
+                      {onMoveSprint && (
+                        <>
+                          <DropdownMenuSeparator />
+                          <DropdownMenuItem
+                            disabled={index === 0}
+                            onSelect={() => onMoveSprint(item, "up")}
+                          >
+                            Move Sprint Up
+                          </DropdownMenuItem>
+                          <DropdownMenuItem
+                            disabled={index === sprints.length - 1}
+                            onSelect={() => onMoveSprint(item, "down")}
+                          >
+                            Move Sprint Down
+                          </DropdownMenuItem>
+                        </>
+                      )}
+                    </DropdownMenuContent>
+                  </DropdownMenu>
+                ) : null}
+              </div>
+            ))}
+          </CardContent>
+        </Card>
+      )}
       <Card className="shadow-sm">
         <CardHeader className="pb-2 pt-4 px-5">
-          <CardTitle className="text-sm font-semibold">Unassigned Project Backlog</CardTitle>
+          <CardTitle className="text-sm font-semibold">Project Backlog</CardTitle>
         </CardHeader>
         <CardContent className="px-5 pb-4">
           {backlogTickets.length === 0 ? (
-            <p className="text-sm text-muted-foreground">No unassigned work items are in this project's backlog.</p>
+            <p className="text-sm text-muted-foreground">No work items are in this project's backlog.</p>
           ) : (
             <div className="space-y-2">
               {backlogTickets.map(ticket => (
                 <div key={ticket.id} className="flex flex-wrap items-center justify-between gap-3 rounded-lg border p-3">
-                  <div className="min-w-0">
+                  <div className="min-w-0 flex-1">
                     <p className="text-xs font-semibold text-muted-foreground">{ticket.itemId}</p>
                     <p className="truncate text-sm font-medium">{ticket.title}</p>
+                    <p className="mt-1 text-xs text-muted-foreground line-clamp-2">{ticket.description || "No description available"}</p>
                     <p className="text-xs text-muted-foreground">
-                      {ticket.priority} · {ticket.storyPoints} Ticket Points · {ticket.assignee}
+                      {TICKET_CONFIG[ticket.type].label} · {ticket.status === "Done Story" ? "Done" : ticket.status === "Blocked Story" ? "Blocked" : ticket.status}
+                    </p>
+                    <p className="text-xs text-muted-foreground">
+                      Product: {ticket.productName || "Not available"} · Product Lead: {ticket.productLeadName || "Unassigned"}
+                    </p>
+                    <p className="text-xs text-muted-foreground">
+                      Assignee: {ticket.assignee} · {ticket.priority} · {ticket.storyPoints} Story Points
                     </p>
                   </div>
                   {sprint.id && onAssignToSprint && <Button size="sm" variant="outline" onClick={() => onAssignToSprint(ticket)}>Add to {sprint.name}</Button>}
@@ -1226,6 +1404,7 @@ export default function PlanWay() {
   const { toast } = useToast();
   const session = getAuthSession();
   const isAdmin = hasAdminAccess(session?.user.role);
+  const canManageSprints = ["SUPER_ADMIN", "ADMIN", "HR", "MANAGER"].includes(session?.user.role ?? "");
   const isIntern = session?.user.role === "INTERN";
   const routeParams = useParams<{ tab?: string }>();
 
@@ -1248,6 +1427,7 @@ export default function PlanWay() {
   }, [routeParams?.tab]);
 
   const [selectedId, setSelectedId] = useState("");
+  const [selectedYear, setSelectedYear] = useState(String(new Date().getFullYear()));
   const [sprintsData, setSprintsData] = useState<Sprint[]>([]);
   const [backlogTickets, setBacklogTickets] = useState<Ticket[]>([]);
   const [sprintsLoading, setSprintsLoading] = useState(false);
@@ -1260,6 +1440,14 @@ export default function PlanWay() {
   const [selectedProjectId, setSelectedProjectId] = useState<string>("");
   const [projectsLoading, setProjectsLoading] = useState(false);
   const [projectsError, setProjectsError] = useState("");
+  const currentYear = String(new Date().getFullYear());
+  const availableYears = Array.from(new Set([
+    currentYear,
+    ...sprintsData
+      .map(item => item.startDate?.slice(0, 4))
+      .filter((year): year is string => Boolean(year)),
+  ])).sort((a, b) => Number(b) - Number(a));
+  const filteredSprints = sprintsData.filter(item => !item.startDate || item.startDate.slice(0, 4) === selectedYear);
 
   // Edit Project dialog state
   const [showEditProjectDialog, setShowEditProjectDialog] = useState(false);
@@ -1304,14 +1492,25 @@ export default function PlanWay() {
   const [taskEditSubmitting, setTaskEditSubmitting] = useState(false);
   const [showSprintDialog, setShowSprintDialog] = useState(false);
   const [sprintForm, setSprintForm] = useState({
+    productId: "",
     sprintSlot: "1",
     startDate: "",
     endDate: "",
     name: "",
+    goal: "",
     status: "Planned" as Sprint["status"],
   });
   const [sprintError, setSprintError] = useState("");
   const [sprintSubmitting, setSprintSubmitting] = useState(false);
+  const [editingSprint, setEditingSprint] = useState<Sprint | null>(null);
+  const [sprintEditForm, setSprintEditForm] = useState({ name: "", goal: "", startDate: "", endDate: "" });
+  const [sprintEditError, setSprintEditError] = useState("");
+  const [sprintEditSubmitting, setSprintEditSubmitting] = useState(false);
+  const [deleteSprintTarget, setDeleteSprintTarget] = useState<Sprint | null>(null);
+  const [deleteSprintSubmitting, setDeleteSprintSubmitting] = useState(false);
+  const [completeSprintTarget, setCompleteSprintTarget] = useState<Sprint | null>(null);
+  const [completeSprintDestinationId, setCompleteSprintDestinationId] = useState("");
+  const [completeSprintSubmitting, setCompleteSprintSubmitting] = useState(false);
   const [assignmentSubmitting, setAssignmentSubmitting] = useState(false);
 
   const loadSprints = useCallback(async (projectId: string, preferredSprintId?: string) => {
@@ -1334,9 +1533,10 @@ export default function PlanWay() {
     try {
       setSprintsLoading(true);
       setSprintsError("");
-      const [payload, tasksPayload] = await Promise.all([
+      const [payload, tasksPayload, backlogPayload] = await Promise.all([
         apiJson<{ sprints: ApiSprint[] }>(`/projects/${encodeURIComponent(projectId)}/sprints`),
         apiJson<{ tasks: ApiTask[] }>(`/tasks?projectId=${encodeURIComponent(projectId)}`),
+        apiJson<{ stories: ApiBacklogStory[] }>("/backlog"),
       ]);
       if (requestId !== sprintLoadRequestId.current) return;
       if (!Array.isArray(payload?.sprints)) {
@@ -1345,10 +1545,20 @@ export default function PlanWay() {
       if (!Array.isArray(tasksPayload?.tasks)) {
         throw new Error("The project work-item service returned an invalid response.");
       }
+      if (!Array.isArray(backlogPayload?.stories)) {
+        throw new Error("The backlog service returned an invalid response.");
+      }
       const nextSprints = payload.sprints.map(item => mapApiSprint(item, tasksPayload.tasks));
       setSprintsData(nextSprints);
       const mappedTasks = tasksPayload.tasks.map(mapApiTicket);
-      setBacklogTickets(mappedTasks.filter(task => task.sprintId === null));
+      const taskBacklog = mappedTasks.filter(task => task.sprintId === null);
+      const backlogStories = backlogPayload.stories.map(mapApiBacklogStory);
+      const productBacklogStories = backlogStories.filter(story => !story.productId || story.productId === projectId);
+      const storyIds = new Set(backlogStories.map(story => story.itemId));
+      setBacklogTickets([
+        ...productBacklogStories,
+        ...taskBacklog.filter(task => !storyIds.has(task.itemId)),
+      ]);
       setSelectedId(current => {
         const nextId = preferredSprintId ?? current;
         return nextSprints.some(item => item.id === nextId) ? nextId : nextSprints[0]?.id ?? "";
@@ -1393,6 +1603,17 @@ export default function PlanWay() {
   }, [selectedProjectId, loadSprints]);
 
   useEffect(() => {
+    if (!availableYears.includes(selectedYear)) {
+      setSelectedYear(availableYears[0] ?? currentYear);
+      return;
+    }
+    setSelectedId(current => {
+      if (filteredSprints.some(item => item.id === current)) return current;
+      return filteredSprints[0]?.id ?? "";
+    });
+  }, [availableYears.join(","), selectedYear, filteredSprints.map(item => item.id).join(",")]);
+
+  useEffect(() => {
     const refreshSprints = () => void loadSprints(selectedProjectId);
     window.addEventListener(APP_DATA_UPDATED_EVENT, refreshSprints);
     return () => window.removeEventListener(APP_DATA_UPDATED_EVENT, refreshSprints);
@@ -1429,7 +1650,11 @@ export default function PlanWay() {
   };
 
   const createSprint = async () => {
-    if (!selectedProject) return;
+    const sprintProduct = projectsList.find(project => project.id === (sprintForm.productId || selectedProjectId));
+    if (!sprintProduct) {
+      setSprintError("Select a product.");
+      return;
+    }
     setSprintError("");
     if (!sprintForm.startDate || !sprintForm.endDate) {
       setSprintError("Start date and end date are required.");
@@ -1441,7 +1666,7 @@ export default function PlanWay() {
     }
     setSprintSubmitting(true);
     try {
-      const created = await apiJson<{ sprint: { id: string | number } }>(`/projects/${selectedProject.id}/sprints`, {
+      const created = await apiJson<{ sprint: { id: string | number } }>(`/projects/${sprintProduct.id}/sprints`, {
         method: "POST",
         body: JSON.stringify({
           ...sprintForm,
@@ -1450,15 +1675,141 @@ export default function PlanWay() {
         }),
       });
       const createdSprintId = String(created.sprint.id);
+      setSelectedProjectId(sprintProduct.id);
+      setSelectedYear(sprintForm.startDate.slice(0, 4));
       setSelectedId(createdSprintId);
-      await loadSprints(selectedProject.id, createdSprintId);
+      await loadSprints(sprintProduct.id, createdSprintId);
       setShowSprintDialog(false);
-      setSprintForm({ sprintSlot: "1", startDate: "", endDate: "", name: "", status: "Planned" });
+      setSprintForm({ productId: "", sprintSlot: "1", startDate: "", endDate: "", name: "", goal: "", status: "Planned" });
       toast({ title: "Sprint created", description: "Monthly sprint limit validated by the backend." });
     } catch (error) {
       setSprintError(error instanceof Error ? error.message : "Unable to create sprint.");
     } finally {
       setSprintSubmitting(false);
+    }
+  };
+
+  const openEditSprint = (item: Sprint) => {
+    if (item.status === "Completed") return;
+    setEditingSprint(item);
+    setSprintEditForm({
+      name: item.name,
+      goal: item.goal,
+      startDate: item.startDate,
+      endDate: item.endDate,
+    });
+    setSprintEditError("");
+  };
+
+  const saveEditedSprint = async () => {
+    if (!editingSprint) return;
+    if (!sprintEditForm.name.trim()) {
+      setSprintEditError("Sprint name is required.");
+      return;
+    }
+    if (!sprintEditForm.startDate || !sprintEditForm.endDate) {
+      setSprintEditError("Start date and end date are required.");
+      return;
+    }
+    if (sprintEditForm.endDate < sprintEditForm.startDate) {
+      setSprintEditError("End date must be on or after start date.");
+      return;
+    }
+    setSprintEditSubmitting(true);
+    setSprintEditError("");
+    try {
+      await apiJson(`/projects/${encodeURIComponent(selectedProjectId)}/sprints/${encodeURIComponent(editingSprint.id)}`, {
+        method: "PATCH",
+        body: JSON.stringify({
+          name: sprintEditForm.name.trim(),
+          goal: sprintEditForm.goal.trim(),
+          startDate: sprintEditForm.startDate,
+          endDate: sprintEditForm.endDate,
+        }),
+      });
+      await loadSprints(selectedProjectId, editingSprint.id);
+      setEditingSprint(null);
+      toast({ title: "Sprint updated", description: "Sprint details were saved successfully." });
+    } catch (error) {
+      setSprintEditError(error instanceof Error ? error.message : "Unable to update sprint.");
+    } finally {
+      setSprintEditSubmitting(false);
+    }
+  };
+
+  const deletePlannedSprint = async () => {
+    if (!deleteSprintTarget) return;
+    setDeleteSprintSubmitting(true);
+    try {
+      const result = await apiJson<{ movedStories: number; movedToSprintId: string | number | null }>(
+        `/projects/${encodeURIComponent(selectedProjectId)}/sprints/${encodeURIComponent(deleteSprintTarget.id)}`,
+        { method: "DELETE" },
+      );
+      await loadSprints(selectedProjectId);
+      setDeleteSprintTarget(null);
+      toast({
+        title: "Sprint deleted",
+        description: result.movedStories
+          ? `${result.movedStories} stories moved safely ${result.movedToSprintId ? "to the next sprint" : "to the backlog"}`
+          : "The sprint was deleted.",
+      });
+    } catch (error) {
+      toast({
+        title: "Unable to delete sprint",
+        description: error instanceof Error ? error.message : "Please try again.",
+        variant: "destructive",
+      });
+    } finally {
+      setDeleteSprintSubmitting(false);
+    }
+  };
+
+  const moveSprint = async (item: Sprint, direction: "up" | "down") => {
+    try {
+      await apiJson(`/projects/${encodeURIComponent(selectedProjectId)}/sprints/${encodeURIComponent(item.id)}/move`, {
+        method: "PATCH",
+        body: JSON.stringify({ direction }),
+      });
+      await loadSprints(selectedProjectId, item.id);
+    } catch (error) {
+      toast({
+        title: "Unable to move sprint",
+        description: error instanceof Error ? error.message : "Please try again.",
+        variant: "destructive",
+      });
+    }
+  };
+
+  const completeActiveSprint = async () => {
+    if (!completeSprintTarget) return;
+    setCompleteSprintSubmitting(true);
+    try {
+      const result = await apiJson<{ movedIncompleteStories: number }>(
+        `/projects/${encodeURIComponent(selectedProjectId)}/sprints/${encodeURIComponent(completeSprintTarget.id)}/complete`,
+        {
+          method: "POST",
+          body: JSON.stringify({
+            moveIncompleteToSprintId: completeSprintDestinationId ? Number(completeSprintDestinationId) : null,
+          }),
+        },
+      );
+      await loadSprints(selectedProjectId);
+      setCompleteSprintTarget(null);
+      setCompleteSprintDestinationId("");
+      toast({
+        title: "Sprint completed",
+        description: result.movedIncompleteStories
+          ? `${result.movedIncompleteStories} incomplete stories moved safely`
+          : "Sprint completed successfully.",
+      });
+    } catch (error) {
+      toast({
+        title: "Unable to complete sprint",
+        description: error instanceof Error ? error.message : "Please try again.",
+        variant: "destructive",
+      });
+    } finally {
+      setCompleteSprintSubmitting(false);
     }
   };
 
@@ -1583,7 +1934,7 @@ export default function PlanWay() {
       }
       setProjectForm({ name: "", description: "", category: "Web Application", status: "Active", startDate: "", endDate: "", assignedEmployeeId: "" });
       setShowProjectDialog(false);
-      toast({ title: "Project created", description: "New project has been created and assigned." });
+      toast({ title: "Product created", description: "New product has been created and assigned." });
     } catch (error) {
       setProjectError(error instanceof Error ? error.message : "Unable to create project.");
     } finally {
@@ -1591,7 +1942,7 @@ export default function PlanWay() {
     }
   };
 
-  const sprint = sprintsData.find(s => s.id === selectedId) ?? sprintsData[0] ?? {
+    const sprint = filteredSprints.find(s => s.id === selectedId) ?? filteredSprints[0] ?? {
     id: "",
     name: "",
     duration: "",
@@ -1601,6 +1952,7 @@ export default function PlanWay() {
     goal: "",
     capacity: 0,
     velocity: 0,
+    sortOrder: 0,
     tickets: [],
   };
 
@@ -1712,7 +2064,7 @@ export default function PlanWay() {
   };
 
   const requestSprintAssignment = (sprintId: string, ticketId: string, fromStatus: StoryStatus, toStatus: StoryStatus) => {
-    const sourceSprint = sprintsData.find(item => item.id === sprintId);
+    const sourceSprint = filteredSprints.find(item => item.id === sprintId);
     const ticket = sourceSprint?.tickets.find(item => item.id === ticketId);
     if (!ticket || ticket.status !== fromStatus) return;
     if (!taskStatusForSprintColumn(ticket.workItemType, toStatus)) {
@@ -1795,32 +2147,56 @@ export default function PlanWay() {
           </h1>
         </div>
         <div className="flex items-center gap-2 flex-wrap">
+          <Select value={selectedYear} onValueChange={setSelectedYear}>
+            <SelectTrigger className="w-28 h-8 text-xs gap-1" aria-label="Year">
+              <CalendarDays size={12} /><SelectValue placeholder="Year" />
+            </SelectTrigger>
+            <SelectContent>
+              {availableYears.map(year => <SelectItem key={year} value={year}>{year}</SelectItem>)}
+            </SelectContent>
+          </Select>
+
+          <Select value={filteredSprints.some(item => item.id === selectedId) ? selectedId : ""} onValueChange={setSelectedId}>
+            <SelectTrigger className="w-44 h-8 text-xs gap-1" aria-label="Select Sprint">
+              <ChevronDown size={12} /><SelectValue placeholder="Select Sprint" />
+            </SelectTrigger>
+            <SelectContent>
+              {filteredSprints.map(s => <SelectItem key={s.id} value={s.id}>{s.name} ({s.status})</SelectItem>)}
+            </SelectContent>
+          </Select>
+
           {projectsList.length > 0 && (
             <Select value={selectedProjectId} onValueChange={setSelectedProjectId}>
-              <SelectTrigger className="w-44 h-8 text-xs gap-1">
+              <SelectTrigger className="w-44 h-8 text-xs gap-1" aria-label="Product">
                 <FolderKanban size={12} className="text-primary shrink-0" />
-                <SelectValue placeholder="Select Project" />
+                <SelectValue placeholder="Product" />
               </SelectTrigger>
               <SelectContent>
                 {projectsList.map(p => (
-                  <SelectItem key={p.id} value={p.id}>{p.name} ({p.status})</SelectItem>
+                  <SelectItem key={p.id} value={p.id}>{p.name}</SelectItem>
                 ))}
               </SelectContent>
             </Select>
           )}
 
+          {isAdmin && (
+            <Button size="sm" variant="outline" className="gap-1.5 h-8 text-xs" onClick={() => { setProjectError(""); setShowProjectDialog(true); }}>
+              <Plus size={13} /> New Product
+            </Button>
+          )}
+
+          {selectedProject && !isIntern && (
+            <Button size="sm" variant="outline" className="gap-1.5 h-8 text-xs" onClick={() => {
+              setSprintError("");
+              setSprintForm(current => ({ ...current, productId: selectedProjectId }));
+              setShowSprintDialog(true);
+            }}>
+              <CalendarDays size={13} /> New Sprint
+            </Button>
+          )}
+
           {sprint.id && (
-            <>
-              <Badge variant="outline" className={cn("px-3 py-1 font-semibold text-xs", STATUS_BADGE[sprint.status])}>{sprint.status} Sprint</Badge>
-              <Select value={selectedId} onValueChange={setSelectedId}>
-                <SelectTrigger className="w-44 h-8 text-xs gap-1">
-                  <ChevronDown size={12} /><SelectValue />
-                </SelectTrigger>
-                <SelectContent>
-                  {sprintsData.map(s => <SelectItem key={s.id} value={s.id}>{s.name} ({s.status})</SelectItem>)}
-                </SelectContent>
-              </Select>
-            </>
+            <Badge variant="outline" className={cn("px-3 py-1 font-semibold text-xs", STATUS_BADGE[sprint.status])}>{sprint.status} Sprint</Badge>
           )}
 
           {canEditProject && selectedProject && (
@@ -1829,30 +2205,6 @@ export default function PlanWay() {
             </Button>
           )}
 
-          {isAdmin && (
-            <Button size="sm" variant="outline" className="gap-1.5 h-8 text-xs" onClick={() => { setProjectError(""); setShowProjectDialog(true); }}>
-              <Plus size={13} /> New Project
-            </Button>
-          )}
-
-          {selectedProject && !isIntern && (
-            <Button size="sm" variant="outline" className="gap-1.5 h-8 text-xs" onClick={() => { setSprintError(""); setShowSprintDialog(true); }}>
-              <CalendarDays size={13} /> New Sprint
-            </Button>
-          )}
-
-          {canCreateTask && (
-            <Button size="sm" className="gap-1.5 h-8 text-xs" onClick={() => {
-              setTaskCreateError("");
-              setTaskCreateForm(current => ({
-                ...current,
-                assignedToUserId: taskCreateAssignees[0]?.id ?? "",
-              }));
-              setShowCreateTicketDialog(true);
-            }}>
-              <Plus size={13} /> New Ticket
-            </Button>
-          )}
         </div>
       </div>
 
@@ -1942,10 +2294,10 @@ export default function PlanWay() {
 
       <Dialog open={showProjectDialog} onOpenChange={setShowProjectDialog}>
         <DialogContent className="max-w-lg">
-          <DialogHeader><DialogTitle>Create and Assign Project</DialogTitle></DialogHeader>
+          <DialogHeader><DialogTitle>Create and Assign Product</DialogTitle></DialogHeader>
           <div className="grid gap-4 py-2">
             <div className="space-y-1.5">
-              <Label>Project name</Label>
+              <Label>Product name</Label>
               <Input value={projectForm.name} onChange={e => setProjectForm(prev => ({ ...prev, name: e.target.value }))} placeholder="Website Development" />
             </div>
             <div className="space-y-1.5">
@@ -1969,7 +2321,7 @@ export default function PlanWay() {
           </div>
           <DialogFooter>
             <Button variant="outline" onClick={() => setShowProjectDialog(false)}>Cancel</Button>
-            <Button onClick={createProject} disabled={projectSubmitting}>{projectSubmitting ? "Creating..." : "Create Project"}</Button>
+            <Button onClick={createProject} disabled={projectSubmitting}>{projectSubmitting ? "Creating..." : "Create Product"}</Button>
           </DialogFooter>
         </DialogContent>
       </Dialog>
@@ -1978,6 +2330,17 @@ export default function PlanWay() {
         <DialogContent className="max-w-md">
           <DialogHeader><DialogTitle>Create Monthly Sprint</DialogTitle></DialogHeader>
           <div className="grid gap-4 py-2">
+            <div className="space-y-1.5">
+              <Label>Product</Label>
+              <Select value={sprintForm.productId} onValueChange={value => setSprintForm(prev => ({ ...prev, productId: value }))}>
+                <SelectTrigger><SelectValue placeholder="Select product" /></SelectTrigger>
+                <SelectContent>
+                  {projectsList.map(product => (
+                    <SelectItem key={product.id} value={product.id}>{product.name}</SelectItem>
+                  ))}
+                </SelectContent>
+              </Select>
+            </div>
             <div className="grid grid-cols-2 gap-3">
               <div className="space-y-1.5">
                 <Label>Sprint slot</Label>
@@ -2003,6 +2366,10 @@ export default function PlanWay() {
               <Label>Sprint name</Label>
               <Input value={sprintForm.name} onChange={event => setSprintForm(prev => ({ ...prev, name: event.target.value }))} placeholder={`Sprint ${sprintForm.sprintSlot}`} />
             </div>
+            <div className="space-y-1.5">
+              <Label>Sprint goal</Label>
+              <Textarea value={sprintForm.goal} onChange={event => setSprintForm(prev => ({ ...prev, goal: event.target.value }))} placeholder="What will this sprint achieve?" />
+            </div>
             <div className="grid grid-cols-2 gap-3">
               <div className="space-y-1.5">
                 <Label>Start date</Label>
@@ -2018,6 +2385,84 @@ export default function PlanWay() {
           <DialogFooter>
             <Button variant="outline" onClick={() => setShowSprintDialog(false)}>Cancel</Button>
             <Button onClick={createSprint} disabled={sprintSubmitting}>{sprintSubmitting ? "Creating..." : "Create Sprint"}</Button>
+          </DialogFooter>
+        </DialogContent>
+      </Dialog>
+
+      <Dialog open={editingSprint !== null} onOpenChange={open => !open && setEditingSprint(null)}>
+        <DialogContent className="max-w-md">
+          <DialogHeader><DialogTitle>Edit Sprint</DialogTitle></DialogHeader>
+          <div className="grid gap-4 py-2">
+            <div className="space-y-1.5">
+              <Label>Sprint name</Label>
+              <Input value={sprintEditForm.name} onChange={event => setSprintEditForm(current => ({ ...current, name: event.target.value }))} />
+            </div>
+            <div className="space-y-1.5">
+              <Label>Goal</Label>
+              <Textarea value={sprintEditForm.goal} onChange={event => setSprintEditForm(current => ({ ...current, goal: event.target.value }))} />
+            </div>
+            <div className="grid grid-cols-2 gap-3">
+              <div className="space-y-1.5">
+                <Label>Start date</Label>
+                <Input type="date" value={sprintEditForm.startDate} onChange={event => setSprintEditForm(current => ({ ...current, startDate: event.target.value }))} />
+              </div>
+              <div className="space-y-1.5">
+                <Label>End date</Label>
+                <Input type="date" value={sprintEditForm.endDate} onChange={event => setSprintEditForm(current => ({ ...current, endDate: event.target.value }))} />
+              </div>
+            </div>
+            {sprintEditError && <p className="text-sm text-destructive">{sprintEditError}</p>}
+          </div>
+          <DialogFooter>
+            <Button variant="outline" onClick={() => setEditingSprint(null)}>Cancel</Button>
+            <Button onClick={saveEditedSprint} disabled={sprintEditSubmitting}>
+              {sprintEditSubmitting ? "Saving..." : "Save Sprint"}
+            </Button>
+          </DialogFooter>
+        </DialogContent>
+      </Dialog>
+
+      <Dialog open={deleteSprintTarget !== null} onOpenChange={open => !open && setDeleteSprintTarget(null)}>
+        <DialogContent className="sm:max-w-md">
+          <DialogHeader><DialogTitle>Delete sprint?</DialogTitle></DialogHeader>
+          <p className="text-sm text-muted-foreground">
+            {deleteSprintTarget
+              ? `Delete "${deleteSprintTarget.name}"? Its stories will move to the next sprint, or to the backlog if no next sprint exists. Stories will not be deleted.`
+              : "The sprint will be deleted."}
+          </p>
+          <DialogFooter>
+            <Button variant="outline" onClick={() => setDeleteSprintTarget(null)}>Cancel</Button>
+            <Button variant="destructive" onClick={deletePlannedSprint} disabled={deleteSprintSubmitting}>
+              {deleteSprintSubmitting ? "Deleting..." : "Delete Sprint"}
+            </Button>
+          </DialogFooter>
+        </DialogContent>
+      </Dialog>
+
+      <Dialog open={completeSprintTarget !== null} onOpenChange={open => !open && setCompleteSprintTarget(null)}>
+        <DialogContent className="sm:max-w-md">
+          <DialogHeader><DialogTitle>Complete {completeSprintTarget?.name ?? "Sprint"}?</DialogTitle></DialogHeader>
+          <div className="grid gap-4 py-2">
+            <p className="text-sm text-muted-foreground">
+              Completed stories stay in this sprint. Choose where incomplete stories should move.
+            </p>
+            <div className="space-y-1.5">
+              <Label>Move incomplete stories to</Label>
+              <Select value={completeSprintDestinationId} onValueChange={setCompleteSprintDestinationId}>
+                <SelectTrigger><SelectValue placeholder="Backlog" /></SelectTrigger>
+                <SelectContent>
+                  {filteredSprints
+                    .filter(item => item.status === "Planned" && item.id !== completeSprintTarget?.id)
+                    .map(item => <SelectItem key={item.id} value={item.id}>{item.name}</SelectItem>)}
+                </SelectContent>
+              </Select>
+            </div>
+          </div>
+          <DialogFooter>
+            <Button variant="outline" onClick={() => setCompleteSprintTarget(null)}>Cancel</Button>
+            <Button onClick={completeActiveSprint} disabled={completeSprintSubmitting}>
+              {completeSprintSubmitting ? "Completing..." : "Complete Sprint"}
+            </Button>
           </DialogFooter>
         </DialogContent>
       </Dialog>
@@ -2296,13 +2741,22 @@ export default function PlanWay() {
               {activeTab === "backlog" && (
                 <BacklogTab
                   sprint={sprint}
+                  sprints={filteredSprints}
                   backlogTickets={backlogTickets}
                   onAssignToSprint={isAdmin ? ticket => updateSprintMembership(ticket, sprint.id) : undefined}
+                  onSelectSprint={setSelectedId}
+                  onEditSprint={canManageSprints ? openEditSprint : undefined}
+                  onDeleteSprint={canManageSprints ? setDeleteSprintTarget : undefined}
+                  onCompleteSprint={canManageSprints ? item => {
+                    setCompleteSprintTarget(item);
+                    setCompleteSprintDestinationId("");
+                  } : undefined}
+                  onMoveSprint={canManageSprints ? moveSprint : undefined}
                 />
               )}
               {activeTab === "board" && (
                 <div className="space-y-6">
-                  {sprintsData.map(boardSprint => (
+                  {filteredSprints.map(boardSprint => (
                     <section key={boardSprint.id} className="space-y-3">
                       <div className="flex flex-wrap items-center justify-between gap-2">
                         <div>
@@ -2323,8 +2777,8 @@ export default function PlanWay() {
                   ))}
                 </div>
               )}
-              {activeTab === "timeline"  && <TimelineTab sprints={sprintsData} />}
-              {activeTab === "reports"   && <ReportsTab sprints={sprintsData} sprint={sprint} />}
+              {activeTab === "timeline"  && <TimelineTab sprints={filteredSprints} />}
+              {activeTab === "reports"   && <ReportsTab sprints={filteredSprints} sprint={sprint} />}
             </motion.div>
           </AnimatePresence>
         )}
